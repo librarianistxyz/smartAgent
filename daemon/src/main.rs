@@ -109,10 +109,17 @@ impl Deduper {
     }
 }
 
+struct ClipboardState {
+    text: String,
+    seq: u64,
+    origin: String,
+}
+
 struct AppState {
     config: Config,
     deduper: Mutex<Deduper>,
     upload_keys: Mutex<HashMap<String, Instant>>,
+    clipboard: Mutex<ClipboardState>,
 }
 
 fn detect_hostname() -> String {
@@ -188,6 +195,198 @@ fn extract_url(payload: &str) -> Option<String> {
     }
 
     None
+}
+
+fn read_from_clipboard() -> Option<String> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Ok(out) = Command::new("wl-paste")
+            .args(["--no-newline"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).to_string();
+                if !s.is_empty() && s.len() <= 256 * 1024 {
+                    return Some(s);
+                }
+            }
+        }
+    }
+
+    let mut cmd = Command::new("xclip");
+    cmd.args(["-o", "-selection", "clipboard"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    if std::env::var_os("DISPLAY").is_none() {
+        cmd.env("DISPLAY", ":0.0");
+    }
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).to_string();
+            if !s.is_empty() && s.len() <= 256 * 1024 {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn run_clipboard_watcher(state: Arc<AppState>) {
+    // Seed initial clipboard without bumping seq so startup doesn't overwrite phone.
+    if let Some(initial) = read_from_clipboard() {
+        let mut clip = state.clipboard.lock().unwrap();
+        clip.text = initial;
+        clip.origin = "pc".to_string();
+    }
+
+    loop {
+        thread::sleep(Duration::from_millis(400));
+        if let Some(current) = read_from_clipboard() {
+            let mut clip = state.clipboard.lock().unwrap();
+            if current != clip.text {
+                clip.text = current;
+                clip.seq = clip.seq.saturating_add(1);
+                clip.origin = "pc".to_string();
+            }
+        }
+    }
+}
+
+fn ensure_tmux_session() -> Result<String, String> {
+    if let Ok(out) = Command::new("tmux")
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if let Some(first) = s.lines().map(str::trim).find(|l| !l.is_empty()) {
+                return Ok(first.to_string());
+            }
+        }
+    }
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let status = Command::new("tmux")
+        .args(["new-session", "-d", "-s", "smart-agent", "-c", &home])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("tmux new-session failed: {}", e))?;
+    if !status.success() {
+        return Err(format!("tmux exited with {}", status));
+    }
+    Ok("smart-agent".to_string())
+}
+
+fn capture_terminal(source: &str) -> Result<(String, String), String> {
+    if source == "daemon" {
+        let out = Command::new("journalctl")
+            .args(["--user", "-u", "smart-scanner.service", "-n", "80", "--no-pager"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("journalctl failed: {}", e))?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        return Ok(("smart-scanner.service".to_string(), text));
+    }
+
+    let session = ensure_tmux_session()?;
+    let out = Command::new("tmux")
+        .args(["capture-pane", "-t", &session, "-p", "-S", "-120"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("tmux capture-pane failed: {}", e))?;
+    let raw = String::from_utf8_lossy(&out.stdout).to_string();
+    let trimmed = raw.trim_end_matches('\n').to_string();
+    Ok((format!("tmux:{}", session), trimmed))
+}
+
+fn send_terminal_input(key: Option<&str>, text: Option<&str>) -> Result<(), String> {
+    let session = ensure_tmux_session()?;
+    if let Some(t) = text {
+        if !t.is_empty() {
+            let status = Command::new("tmux")
+                .args(["send-keys", "-t", &session, "-l", "--", t])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| format!("tmux send-keys text failed: {}", e))?;
+            if !status.success() {
+                return Err(format!("tmux send-keys exited with {}", status));
+            }
+        }
+    }
+    if let Some(k) = key {
+        let mapped = match k {
+            "C-c" | "ctrl+c" | "ctrl_c" => Some("C-c"),
+            "Enter" | "Return" => Some("Enter"),
+            "BSpace" | "BackSpace" => Some("BSpace"),
+            "Tab" => Some("Tab"),
+            "y" => Some("y"),
+            "n" => Some("n"),
+            "C-l" | "clear" => Some("C-l"),
+            _ => None,
+        };
+        if let Some(mk) = mapped {
+            let status = Command::new("tmux")
+                .args(["send-keys", "-t", &session, mk])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| format!("tmux send-keys key failed: {}", e))?;
+            if !status.success() {
+                return Err(format!("tmux send-keys exited with {}", status));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn type_on_pc(text: Option<&str>, key: Option<&str>) -> Result<(), String> {
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+    if let Some(k) = key {
+        let allowed = match k {
+            "Return" | "BackSpace" | "Tab" | "Escape" | "space" => k,
+            _ => return Err(format!("unsupported key: {}", k)),
+        };
+        let status = Command::new("xdotool")
+            .env("DISPLAY", &display)
+            .args(["key", "--clearmodifiers", allowed])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("xdotool key failed: {}", e))?;
+        if !status.success() {
+            return Err(format!("xdotool key exited with {}", status));
+        }
+        return Ok(());
+    }
+
+    if let Some(t) = text {
+        if t.is_empty() {
+            return Ok(());
+        }
+        let status = Command::new("xdotool")
+            .env("DISPLAY", &display)
+            .args(["type", "--clearmodifiers", "--delay", "0", "--", t])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("xdotool type failed: {}", e))?;
+        if !status.success() {
+            return Err(format!("xdotool type exited with {}", status));
+        }
+    }
+    Ok(())
 }
 
 fn spawn_browser_cmd(bin: &str, url: &str) -> Result<(), String> {
@@ -659,6 +858,153 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
+    if method == "GET" && path.starts_with("/terminal") {
+        let source = path
+            .split_once("source=")
+            .and_then(|(_, rest)| rest.split('&').next())
+            .unwrap_or("tmux");
+        match capture_terminal(source) {
+            Ok((session, output)) => {
+                let body = serde_json::json!({
+                    "ok": true,
+                    "session": session,
+                    "output": output,
+                })
+                .to_string();
+                write_http_response(&mut stream, "200 OK", &body);
+            }
+            Err(e) => {
+                let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                write_http_response(&mut stream, "500 Internal Server Error", &body);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/terminal/key") {
+        let capped = (content_length as usize).min(16 * 1024);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            if let Err(e) = reader.read_exact(&mut buf) {
+                let msg = format!(r#"{{"ok":false,"error":"incomplete body: {}"}}"#, e);
+                write_http_response(&mut stream, "400 Bad Request", &msg);
+                return;
+            }
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        let key = val.get("key").and_then(|v| v.as_str());
+        let text = val.get("text").and_then(|v| v.as_str());
+        match send_terminal_input(key, text) {
+            Ok(()) => write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#),
+            Err(e) => {
+                let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                write_http_response(&mut stream, "500 Internal Server Error", &body);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/type") {
+        let capped = (content_length as usize).min(16 * 1024);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            if let Err(e) = reader.read_exact(&mut buf) {
+                let msg = format!(r#"{{"ok":false,"error":"incomplete body: {}"}}"#, e);
+                write_http_response(&mut stream, "400 Bad Request", &msg);
+                return;
+            }
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        let text = val.get("text").and_then(|v| v.as_str());
+        let key = val.get("key").and_then(|v| v.as_str());
+        match type_on_pc(text, key) {
+            Ok(()) => write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#),
+            Err(e) => {
+                let msg = serde_json::json!({"ok": false, "error": e}).to_string();
+                write_http_response(&mut stream, "500 Internal Server Error", &msg);
+            }
+        }
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/clipboard") {
+        let since: u64 = path
+            .split_once("since=")
+            .and_then(|(_, rest)| rest.split('&').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let clip = state.clipboard.lock().unwrap();
+        let changed = clip.seq > since && !clip.text.is_empty();
+        let body = if changed {
+            serde_json::json!({
+                "ok": true,
+                "seq": clip.seq,
+                "changed": true,
+                "origin": clip.origin,
+                "text": clip.text,
+            })
+            .to_string()
+        } else {
+            serde_json::json!({
+                "ok": true,
+                "seq": clip.seq,
+                "changed": false,
+            })
+            .to_string()
+        };
+        write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/clipboard") {
+        let capped = (content_length as usize).min(256 * 1024);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            if let Err(e) = reader.read_exact(&mut buf) {
+                let msg = format!(r#"{{"ok":false,"error":"incomplete body: {}"}}"#, e);
+                write_http_response(&mut stream, "400 Bad Request", &msg);
+                return;
+            }
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let text = serde_json::from_str::<serde_json::Value>(&body_str)
+            .ok()
+            .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+            .unwrap_or_else(|| body_str.to_string());
+        if text.is_empty() {
+            write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"ok":false,"error":"empty clipboard"}"#,
+            );
+            return;
+        }
+        let seq = {
+            let mut clip = state.clipboard.lock().unwrap();
+            if clip.text != text {
+                clip.text = text.clone();
+                clip.seq = clip.seq.saturating_add(1);
+                clip.origin = "phone".to_string();
+            }
+            clip.seq
+        };
+        let _ = copy_to_clipboard(&text);
+        println!(
+            "[{}] CLIP (phone -> pc) {} chars",
+            timestamp(),
+            text.chars().count()
+        );
+        let resp = serde_json::json!({
+            "ok": true,
+            "seq": seq,
+        })
+        .to_string();
+        write_http_response(&mut stream, "200 OK", &resp);
+        return;
+    }
+
     if method == "POST" && path.starts_with("/upload") {
         handle_upload(
             &mut reader,
@@ -1007,6 +1353,11 @@ fn main() {
     let state = Arc::new(AppState {
         deduper: Mutex::new(Deduper::new(config.cooldown)),
         upload_keys: Mutex::new(HashMap::new()),
+        clipboard: Mutex::new(ClipboardState {
+            text: String::new(),
+            seq: 0,
+            origin: "pc".to_string(),
+        }),
         config,
     });
 
@@ -1023,6 +1374,9 @@ fn main() {
 
     let udp_state = Arc::clone(&state);
     thread::spawn(move || run_udp_discovery(udp_state));
+
+    let clip_state = Arc::clone(&state);
+    thread::spawn(move || run_clipboard_watcher(clip_state));
 
     if state.config.enable_bt {
         let bt_state = Arc::clone(&state);

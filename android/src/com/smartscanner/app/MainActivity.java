@@ -1,11 +1,14 @@
 package com.smartscanner.app;
 
+import android.animation.ArgbEvaluator;
+import android.animation.ValueAnimator;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.bluetooth.BluetoothDevice;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -18,6 +21,7 @@ import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
+import android.graphics.drawable.GradientDrawable;
 import android.media.MediaMetadataRetriever;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -46,6 +50,8 @@ import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Size;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.inputmethod.InputMethodManager;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.Surface;
@@ -57,11 +63,14 @@ import android.widget.EditText;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
@@ -69,6 +78,7 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.URL;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -88,6 +98,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     private static final String PREFS = "smart_scanner_prefs";
     private static final String KEY_HOST = "pc_host";
     private static final String KEY_BT_MAC = "bt_mac";
+    private static final String KEY_CLIP_SYNC = "clip_sync_enabled";
     private static final long SCAN_COOLDOWN_MS = 2200L;
     private static final float SHAKE_THRESHOLD = 13.5f;
     private static final long SHAKE_DEBOUNCE_MS = 1600L;
@@ -121,6 +132,34 @@ public class MainActivity extends Activity implements SensorEventListener {
     private TextView throwPillText;
     private TextView throwQueueStatus;
     private LinearLayout uploadPreviewList;
+    private Button btnClipSync;
+    private TextView clipSyncPreview;
+    private Button btnLiveTyping;
+    private View liveTypingPanel;
+    private EditText inputLiveTyping;
+    private Button btnConnDropdown;
+    private View connDropdownBody;
+    private Button btnTermMirror;
+    private View termMirrorPanel;
+    private Button btnTermSrcTmux;
+    private Button btnTermSrcDaemon;
+    private TextView termSessionLabel;
+    private ScrollView termScroll;
+    private TextView termOutput;
+    private EditText inputTermCmd;
+    private boolean connDropdownOpen = false;
+    private boolean liveTypingOpen = false;
+    private boolean termMirrorOpen = false;
+    private String termSource = "tmux";
+    private String lastTermOutput = "";
+    private String prevLiveText = "";
+    private boolean suppressingLiveEdit = false;
+
+    private ClipboardManager clipboardManager;
+    private volatile boolean clipSyncEnabled = true;
+    private volatile long lastClipSeq = 0L;
+    private volatile String lastSyncedClipText = "";
+    private final ExecutorService clipExecutor = Executors.newSingleThreadExecutor();
 
     private final List<Uri> queuedFiles = new ArrayList<>();
     private final AtomicBoolean throwingFiles = new AtomicBoolean(false);
@@ -203,6 +242,29 @@ public class MainActivity extends Activity implements SensorEventListener {
         Button btnDiscover = findViewById(R.id.btn_discover);
         Button btnBtPick = findViewById(R.id.btn_bt_pick);
         Button btnResetZoom = findViewById(R.id.btn_reset_zoom);
+        btnClipSync = findViewById(R.id.btn_clip_sync);
+        clipSyncPreview = findViewById(R.id.clip_sync_preview);
+        btnLiveTyping = findViewById(R.id.btn_live_typing);
+        liveTypingPanel = findViewById(R.id.live_typing_panel);
+        inputLiveTyping = findViewById(R.id.input_live_typing);
+        btnConnDropdown = findViewById(R.id.btn_conn_dropdown);
+        connDropdownBody = findViewById(R.id.conn_dropdown_body);
+        btnTermMirror = findViewById(R.id.btn_term_mirror);
+        termMirrorPanel = findViewById(R.id.term_mirror_panel);
+        btnTermSrcTmux = findViewById(R.id.btn_term_src_tmux);
+        btnTermSrcDaemon = findViewById(R.id.btn_term_src_daemon);
+        termSessionLabel = findViewById(R.id.term_session_label);
+        termScroll = findViewById(R.id.term_scroll);
+        termOutput = findViewById(R.id.term_output);
+        inputTermCmd = findViewById(R.id.input_term_cmd);
+        Button btnTermCtrlC = findViewById(R.id.btn_term_ctrlc);
+        Button btnTermEnter = findViewById(R.id.btn_term_enter);
+        Button btnTermY = findViewById(R.id.btn_term_y);
+        Button btnTermN = findViewById(R.id.btn_term_n);
+        Button btnTermRun = findViewById(R.id.btn_term_run);
+        Button btnKeyBksp = findViewById(R.id.btn_key_bksp);
+        Button btnKeyTab = findViewById(R.id.btn_key_tab);
+        Button btnKeyEnter = findViewById(R.id.btn_key_enter);
         View btnPickFiles = findViewById(R.id.btn_pick_files);
         Button btnThrowNow = findViewById(R.id.btn_throw_now);
         Button btnClearFiles = findViewById(R.id.btn_clear_files);
@@ -253,11 +315,84 @@ public class MainActivity extends Activity implements SensorEventListener {
             applyZoomAndFocus(true);
             updateZoomBadge();
         });
+        btnClipSync.setOnClickListener(v -> {
+            clipSyncEnabled = !clipSyncEnabled;
+            prefs.edit().putBoolean(KEY_CLIP_SYNC, clipSyncEnabled).apply();
+            updateClipSyncButton();
+        });
+        btnLiveTyping.setOnClickListener(v -> toggleLiveTyping());
+        btnTermMirror.setOnClickListener(v -> toggleTermMirror());
+        termScroll.setOnTouchListener((v, event) -> {
+            v.getParent().requestDisallowInterceptTouchEvent(true);
+            if ((event.getAction() & MotionEvent.ACTION_MASK) == MotionEvent.ACTION_UP) {
+                v.getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            return false;
+        });
+        btnTermSrcTmux.setOnClickListener(v -> setTermSource("tmux"));
+        btnTermSrcDaemon.setOnClickListener(v -> setTermSource("daemon"));
+        btnTermCtrlC.setOnClickListener(v -> sendTerminalKey("C-c", null));
+        btnTermEnter.setOnClickListener(v -> sendTerminalKey("Enter", null));
+        btnTermY.setOnClickListener(v -> sendTerminalKey("y", null));
+        btnTermN.setOnClickListener(v -> sendTerminalKey("n", null));
+        btnTermRun.setOnClickListener(v -> {
+            String cmd = inputTermCmd.getText().toString();
+            if (!cmd.trim().isEmpty()) {
+                sendTerminalKey("Enter", cmd);
+                inputTermCmd.setText("");
+            }
+        });
+        btnConnDropdown.setOnClickListener(v -> {
+            connDropdownOpen = !connDropdownOpen;
+            connDropdownBody.setVisibility(connDropdownOpen ? View.VISIBLE : View.GONE);
+            btnConnDropdown.setText(connDropdownOpen ? "Connection & Pairing  ▴" : "Connection & Pairing  ▾");
+        });
+        btnKeyBksp.setOnClickListener(v -> sendPcKey("BackSpace"));
+        btnKeyTab.setOnClickListener(v -> sendPcKey("Tab"));
+        btnKeyEnter.setOnClickListener(v -> {
+            sendPcKey("Return");
+            suppressingLiveEdit = true;
+            prevLiveText = "";
+            inputLiveTyping.setText("");
+            suppressingLiveEdit = false;
+        });
+        inputLiveTyping.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (suppressingLiveEdit) return;
+                String curr = s.toString();
+                if (curr.equals(prevLiveText)) return;
+                // Compute common prefix to handle incremental typing + backspaces cleanly
+                int common = 0;
+                int minLen = Math.min(prevLiveText.length(), curr.length());
+                while (common < minLen && prevLiveText.charAt(common) == curr.charAt(common)) {
+                    common++;
+                }
+                int backspaces = prevLiveText.length() - common;
+                String added = curr.substring(common);
+                prevLiveText = curr;
+                for (int i = 0; i < backspaces; i++) {
+                    sendPcKey("BackSpace");
+                }
+                if (!added.isEmpty()) {
+                    sendPcText(added);
+                }
+            }
+        });
         btnPickFiles.setOnClickListener(v -> openFilePicker());
         btnThrowNow.setOnClickListener(v -> throwQueuedFiles());
         btnClearFiles.setOnClickListener(v -> clearQueuedFiles());
         btnThrowClearPill.setOnClickListener(v -> clearQueuedFiles());
         throwPill.setOnClickListener(v -> throwQueuedFiles());
+
+        clipSyncEnabled = prefs.getBoolean(KEY_CLIP_SYNC, true);
+        updateClipSyncButton();
+        clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboardManager != null) {
+            clipboardManager.addPrimaryClipChangedListener(phoneClipListener);
+        }
 
         String ver = NativeScanner.nativeVersion();
         engineVersionText.setText("Engine: " + ver);
@@ -297,6 +432,18 @@ public class MainActivity extends Activity implements SensorEventListener {
                 discoverPcAsync();
             }
         }, 5, 5, TimeUnit.SECONDS);
+
+        autoPairScheduler.scheduleWithFixedDelay(() -> {
+            if (wifiReachable && clipSyncEnabled && !isFinishing() && !isDestroyed()) {
+                pollPcClipboard();
+            }
+        }, 1200, 1200, TimeUnit.MILLISECONDS);
+
+        autoPairScheduler.scheduleWithFixedDelay(() -> {
+            if (wifiReachable && termMirrorOpen && currentTab == Tab.MORE && !isFinishing() && !isDestroyed()) {
+                pollTerminalMirror();
+            }
+        }, 650, 650, TimeUnit.MILLISECONDS);
     }
 
     private void requestNeededPermissions() {
@@ -1329,13 +1476,290 @@ public class MainActivity extends Activity implements SensorEventListener {
         super.onPause();
     }
 
+    private void toggleTermMirror() {
+        termMirrorOpen = !termMirrorOpen;
+        termMirrorPanel.setVisibility(termMirrorOpen ? View.VISIBLE : View.GONE);
+        btnTermMirror.setBackgroundResource(termMirrorOpen ? R.drawable.btn_primary : R.drawable.btn_secondary);
+        btnTermMirror.setTextColor(termMirrorOpen ? 0xFFFFFFFF : getColor(R.color.text_primary));
+        btnTermMirror.setText(termMirrorOpen ? "Live Terminal Mirror (Live)" : "Live Terminal Mirror");
+        if (termMirrorOpen) {
+            pollTerminalMirror();
+        }
+    }
+
+    private void setTermSource(String src) {
+        termSource = src;
+        boolean isTmux = "tmux".equals(src);
+        btnTermSrcTmux.setBackgroundResource(isTmux ? R.drawable.btn_primary : R.drawable.btn_secondary);
+        btnTermSrcTmux.setTextColor(isTmux ? 0xFFFFFFFF : getColor(R.color.text_primary));
+        btnTermSrcDaemon.setBackgroundResource(!isTmux ? R.drawable.btn_primary : R.drawable.btn_secondary);
+        btnTermSrcDaemon.setTextColor(!isTmux ? 0xFFFFFFFF : getColor(R.color.text_primary));
+        lastTermOutput = "";
+        pollTerminalMirror();
+    }
+
+    private void pollTerminalMirror() {
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        String src = termSource;
+        clipExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("http://" + host + ":" + port + "/terminal?source=" + src);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(2000);
+                if (conn.getResponseCode() != 200) return;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                String session = obj.optString("session", src);
+                String output = obj.optString("output", "");
+                if (!output.equals(lastTermOutput)) {
+                    boolean firstLoad = lastTermOutput.isEmpty();
+                    lastTermOutput = output;
+                    String display = output.isEmpty() ? "(empty terminal)" : output;
+                    runOnUiThread(() -> {
+                        boolean nearBottom = firstLoad || isNearBottom(termScroll);
+                        termSessionLabel.setText("Source: " + session);
+                        termOutput.setText(display);
+                        if (nearBottom) {
+                            termScroll.post(() -> termScroll.fullScroll(View.FOCUS_DOWN));
+                        }
+                    });
+                } else {
+                    runOnUiThread(() -> termSessionLabel.setText("Source: " + session));
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private static boolean isNearBottom(ScrollView sv) {
+        if (sv == null || sv.getChildCount() == 0) return true;
+        View child = sv.getChildAt(0);
+        int diff = child.getBottom() - (sv.getHeight() + sv.getScrollY());
+        return diff <= 80;
+    }
+
+    private void sendTerminalKey(String key, String text) {
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        vibrateShort();
+        clipExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("http://" + host + ":" + port + "/terminal/key");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(2000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                org.json.JSONObject body = new org.json.JSONObject();
+                if (key != null) body.put("key", key);
+                if (text != null) body.put("text", text);
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                    os.flush();
+                }
+                conn.getResponseCode();
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            pollTerminalMirror();
+        });
+    }
+
+    private void toggleLiveTyping() {
+        liveTypingOpen = !liveTypingOpen;
+        liveTypingPanel.setVisibility(liveTypingOpen ? View.VISIBLE : View.GONE);
+        btnLiveTyping.setBackgroundResource(liveTypingOpen ? R.drawable.btn_primary : R.drawable.btn_secondary);
+        btnLiveTyping.setTextColor(liveTypingOpen ? 0xFFFFFFFF : getColor(R.color.text_primary));
+        btnLiveTyping.setText(liveTypingOpen ? "Live Typing (Active)" : "Live Typing");
+        if (liveTypingOpen) {
+            inputLiveTyping.requestFocus();
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showSoftInput(inputLiveTyping, InputMethodManager.SHOW_IMPLICIT);
+            }
+        }
+    }
+
+    private void sendPcText(String text) {
+        sendTypePayload(text, null);
+    }
+
+    private void sendPcKey(String key) {
+        sendTypePayload(null, key);
+    }
+
+    private void sendTypePayload(String text, String key) {
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        clipExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("http://" + host + ":" + port + "/type");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(2000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                org.json.JSONObject body = new org.json.JSONObject();
+                if (text != null) body.put("text", text);
+                if (key != null) body.put("key", key);
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                    os.flush();
+                }
+                conn.getResponseCode();
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void updateClipSyncButton() {
+        if (btnClipSync == null) return;
+        btnClipSync.setText(clipSyncEnabled ? "Auto Clipboard Sync: ON" : "Auto Clipboard Sync: OFF");
+        btnClipSync.setBackgroundResource(clipSyncEnabled ? R.drawable.btn_primary : R.drawable.btn_secondary);
+        btnClipSync.setTextColor(clipSyncEnabled ? 0xFFFFFFFF : getColor(R.color.text_primary));
+    }
+
+    private final ClipboardManager.OnPrimaryClipChangedListener phoneClipListener = () -> {
+        if (!clipSyncEnabled || !wifiReachable || clipboardManager == null) return;
+        try {
+            ClipData clip = clipboardManager.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return;
+            CharSequence cs = clip.getItemAt(0).coerceToText(this);
+            if (cs == null) return;
+            String text = cs.toString();
+            if (text.isEmpty() || text.equals(lastSyncedClipText)) return;
+            lastSyncedClipText = text;
+            pushClipboardToPc(text);
+        } catch (Exception ignored) {
+        }
+    };
+
+    private void pollPcClipboard() {
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        clipExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("http://" + host + ":" + port + "/clipboard?since=" + lastClipSeq);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(2000);
+                if (conn.getResponseCode() != 200) return;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                long seq = obj.optLong("seq", lastClipSeq);
+                boolean changed = obj.optBoolean("changed", false);
+                String origin = obj.optString("origin", "pc");
+                if (seq > lastClipSeq) {
+                    lastClipSeq = seq;
+                }
+                if (changed && !"phone".equals(origin)) {
+                    String text = obj.optString("text", "");
+                    if (!text.isEmpty() && !text.equals(lastSyncedClipText)) {
+                        lastSyncedClipText = text;
+                        runOnUiThread(() -> {
+                            if (clipboardManager != null) {
+                                clipboardManager.setPrimaryClip(ClipData.newPlainText("Smart Agent", text));
+                            }
+                            if (clipSyncPreview != null) {
+                                clipSyncPreview.setText("PC → Phone: " + text);
+                            }
+                        });
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void pushClipboardToPc(String text) {
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        clipExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("http://" + host + ":" + port + "/clipboard");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(2000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                org.json.JSONObject body = new org.json.JSONObject();
+                body.put("text", text);
+                body.put("source", "phone");
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                    os.flush();
+                }
+                if (conn.getResponseCode() == 200) {
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                    }
+                    org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                    long seq = obj.optLong("seq", lastClipSeq);
+                    if (seq > lastClipSeq) lastClipSeq = seq;
+                    runOnUiThread(() -> {
+                        if (clipSyncPreview != null) {
+                            clipSyncPreview.setText("Phone → PC: " + text);
+                        }
+                    });
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
     @Override
     protected void onDestroy() {
+        if (clipboardManager != null) {
+            clipboardManager.removePrimaryClipChangedListener(phoneClipListener);
+        }
         closeCamera();
         stopCameraThread();
         transport.getBtClient().close();
         autoPairScheduler.shutdownNow();
         uploadPool.shutdownNow();
+        clipExecutor.shutdownNow();
         netExecutor.shutdownNow();
         super.onDestroy();
     }

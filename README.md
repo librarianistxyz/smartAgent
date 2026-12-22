@@ -1,4 +1,4 @@
-# Smart Agent (PC Daemon + Android SDK/NDK/Rust)
+#                       
 
 **Smart Agent** (`com.smartscanner.app`) turns your Android phone into a wireless QR/barcode scanner and instant file-thrower for your Linux PC.
 
