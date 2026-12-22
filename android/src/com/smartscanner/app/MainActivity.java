@@ -37,6 +37,8 @@ import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -97,6 +99,8 @@ public class MainActivity extends Activity implements SensorEventListener {
     private static final int REQ_PICK_FILES = 43;
     private static final String PREFS = "smart_scanner_prefs";
     private static final String KEY_HOST = "pc_host";
+    private static final String KEY_TAILSCALE_HOST = "tailscale_host";
+    private static final String DEFAULT_TAILSCALE_HOST = "100.81.150.86:8787";
     private static final String KEY_BT_MAC = "bt_mac";
     private static final String KEY_CLIP_SYNC = "clip_sync_enabled";
     private static final long SCAN_COOLDOWN_MS = 2200L;
@@ -124,6 +128,8 @@ public class MainActivity extends Activity implements SensorEventListener {
     private TextView zoomBadge;
     private TextView engineVersionText;
     private EditText inputHost;
+    private EditText inputTailscaleHost;
+    private volatile String tailscaleHost = DEFAULT_TAILSCALE_HOST;
     private Button btnModeAuto;
     private Button btnModeWifi;
     private Button btnModeBt;
@@ -160,6 +166,8 @@ public class MainActivity extends Activity implements SensorEventListener {
     private volatile long lastClipSeq = 0L;
     private volatile String lastSyncedClipText = "";
     private final ExecutorService clipExecutor = Executors.newSingleThreadExecutor();
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     private final List<Uri> queuedFiles = new ArrayList<>();
     private final AtomicBoolean throwingFiles = new AtomicBoolean(false);
@@ -226,6 +234,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         zoomBadge = findViewById(R.id.zoom_badge);
         engineVersionText = findViewById(R.id.engine_version);
         inputHost = findViewById(R.id.input_host);
+        inputTailscaleHost = findViewById(R.id.input_tailscale_host);
         btnModeAuto = findViewById(R.id.btn_mode_auto);
         btnModeWifi = findViewById(R.id.btn_mode_wifi);
         btnModeBt = findViewById(R.id.btn_mode_bt);
@@ -284,6 +293,19 @@ public class MainActivity extends Activity implements SensorEventListener {
             inputHost.setText(savedHost);
             transport.setEndpoint(savedHost);
         }
+
+        tailscaleHost = prefs.getString(KEY_TAILSCALE_HOST, DEFAULT_TAILSCALE_HOST);
+        inputTailscaleHost.setText(tailscaleHost);
+        inputTailscaleHost.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                String val = s.toString().trim();
+                tailscaleHost = val;
+                prefs.edit().putString(KEY_TAILSCALE_HOST, val).apply();
+            }
+        });
 
         inputHost.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -425,11 +447,26 @@ public class MainActivity extends Activity implements SensorEventListener {
 
         previewView.setSurfaceTextureListener(surfaceListener);
         requestNeededPermissions();
+        registerNetworkWatcher();
         discoverPcAsync();
         autoReconnectBt();
         autoPairScheduler.scheduleWithFixedDelay(() -> {
-            if (!wifiReachable && !isFinishing() && !isDestroyed()) {
-                discoverPcAsync();
+            if (!isFinishing() && !isDestroyed()) {
+                if (!wifiReachable) {
+                    discoverPcAsync();
+                } else {
+                    String h = transport.getHost();
+                    if (h == null || h.isEmpty()) {
+                        wifiReachable = false;
+                        discoverPcAsync();
+                    } else {
+                        String ping = NativeScanner.nativePingPc(h, transport.getPort());
+                        if (ping == null || ping.startsWith("ERR:") || !ping.contains("smart-scanner")) {
+                            wifiReachable = false;
+                            discoverPcAsync();
+                        }
+                    }
+                }
             }
         }, 5, 5, TimeUnit.SECONDS);
 
@@ -506,6 +543,28 @@ public class MainActivity extends Activity implements SensorEventListener {
         });
     }
 
+    private void registerNetworkWatcher() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    wifiReachable = false;
+                    discoverPcAsync();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    wifiReachable = false;
+                    discoverPcAsync();
+                }
+            };
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        } catch (Exception ignored) {
+        }
+    }
+
     private static String safeName(String name) {
         return (name == null || name.isEmpty()) ? "PC" : name;
     }
@@ -527,50 +586,100 @@ public class MainActivity extends Activity implements SensorEventListener {
         return "";
     }
 
+    private static String extractHostOnly(String endpoint) {
+        if (endpoint == null) return "";
+        String t = endpoint.trim();
+        if (t.startsWith("http://")) t = t.substring(7);
+        else if (t.startsWith("https://")) t = t.substring(8);
+        int slash = t.indexOf('/');
+        if (slash >= 0) t = t.substring(0, slash);
+        int colon = t.lastIndexOf(':');
+        return (colon > 0) ? t.substring(0, colon) : t;
+    }
+
+    private static int extractPort(String endpoint) {
+        if (endpoint == null) return 8787;
+        int colon = endpoint.lastIndexOf(':');
+        if (colon > 0 && colon < endpoint.length() - 1) {
+            try {
+                return Integer.parseInt(endpoint.substring(colon + 1).trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return 8787;
+    }
+
     private void discoverPcAsync() {
         if (!discovering.compareAndSet(false, true)) {
             return;
         }
         netExecutor.execute(() -> {
             try {
-                // First verify saved host if we have one
-                String currentHost = transport.getHost();
-                if (currentHost != null && !currentHost.isEmpty()) {
-                    String ping = NativeScanner.nativePingPc(currentHost, transport.getPort());
+                // 1. Try saved LAN host first
+                String savedLan = prefs.getString(KEY_HOST, "");
+                if (!savedLan.isEmpty()) {
+                    String lanIp = extractHostOnly(savedLan);
+                    int lanPort = extractPort(savedLan);
+                    String ping = NativeScanner.nativePingPc(lanIp, lanPort);
                     if (ping != null && !ping.startsWith("ERR:") && ping.contains("smart-scanner")) {
                         wifiReachable = true;
+                        transport.setEndpoint(savedLan);
                         refreshStatusBanner();
                         return;
                     }
                 }
 
+                // 2. Scan local Wi-Fi subnet if connected to Wi-Fi
                 String localIp = getWifiIpv4Address();
-                String found = NativeScanner.nativeDiscoverPcInSubnet(900, localIp);
-                if (found != null && !found.isEmpty()) {
-                    String[] parts = found.split("\\|", 2);
-                    String endpoint = parts[0];
-                    String hostname = parts.length > 1 ? parts[1] : "PC";
-                    wifiReachable = true;
-                    transport.setEndpoint(endpoint);
-                    prefs.edit().putString(KEY_HOST, endpoint).apply();
-                    runOnUiThread(() -> {
-                        if (!endpoint.equals(inputHost.getText().toString().trim())) {
-                            inputHost.setText(endpoint);
-                        }
-                        statusDot.setBackgroundResource(R.drawable.status_dot_green);
-                        statusText.setText("Auto-paired " + hostname + " (" + endpoint + ")");
-                    });
-                } else {
-                    wifiReachable = false;
-                    if (!transport.getHost().isEmpty()) {
+                if (!localIp.isEmpty()) {
+                    String found = NativeScanner.nativeDiscoverPcInSubnet(900, localIp);
+                    if (found != null && !found.isEmpty()) {
+                        String[] parts = found.split("\\|", 2);
+                        String endpoint = parts[0];
+                        String hostname = parts.length > 1 ? parts[1] : "PC";
+                        wifiReachable = true;
+                        transport.setEndpoint(endpoint);
+                        prefs.edit().putString(KEY_HOST, endpoint).apply();
                         runOnUiThread(() -> {
-                            statusDot.setBackgroundResource(R.drawable.status_dot_amber);
-                            statusText.setText("Searching for PC on Wi-Fi...");
+                            if (!endpoint.equals(inputHost.getText().toString().trim())) {
+                                inputHost.setText(endpoint);
+                            }
+                            statusDot.setBackgroundResource(R.drawable.status_dot_green);
+                            statusText.setText("LAN → " + hostname + " (" + endpoint + ")");
                         });
-                    } else {
-                        refreshStatusBanner();
+                        return;
                     }
                 }
+
+                // 3. Fallback to Tailscale remote endpoint (works on mobile data / remote Wi-Fi)
+                String ts = tailscaleHost != null ? tailscaleHost.trim() : "";
+                if (!ts.isEmpty()) {
+                    String tsHost = extractHostOnly(ts);
+                    int tsPort = extractPort(ts);
+                    String ping = NativeScanner.nativePingPc(tsHost, tsPort);
+                    if (ping != null && !ping.startsWith("ERR:") && ping.contains("smart-scanner")) {
+                        wifiReachable = true;
+                        transport.setEndpoint(ts);
+                        String hostname = "PC";
+                        try {
+                            org.json.JSONObject obj = new org.json.JSONObject(ping);
+                            hostname = obj.optString("hostname", "PC");
+                        } catch (Exception ignored) {
+                        }
+                        final String finalHost = hostname;
+                        runOnUiThread(() -> {
+                            statusDot.setBackgroundResource(R.drawable.status_dot_green);
+                            statusText.setText("Tailscale → " + finalHost + " (" + ts + ")");
+                        });
+                        return;
+                    }
+                }
+
+                wifiReachable = false;
+                runOnUiThread(() -> {
+                    statusDot.setBackgroundResource(R.drawable.status_dot_amber);
+                    statusText.setText("Searching LAN & Tailscale...");
+                });
             } finally {
                 discovering.set(false);
             }
@@ -1751,6 +1860,12 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     @Override
     protected void onDestroy() {
+        if (connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+        }
         if (clipboardManager != null) {
             clipboardManager.removePrimaryClipChangedListener(phoneClipListener);
         }
