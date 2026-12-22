@@ -1,0 +1,17 @@
+# Rust build outputs
+/daemon/target/
+/android/rust-core/target/
+**/target/
+
+# Android build outputs & artifacts
+/android/build/
+/android/build-check/
+/android/*.apk
+/android/*.idsig
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/

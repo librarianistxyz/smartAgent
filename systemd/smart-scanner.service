@@ -1,0 +1,16 @@
+[Unit]
+Description=Smart Scanner PC Daemon (Wi-Fi + Bluetooth RFCOMM)
+After=network-online.target bluetooth.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/librarianist/Documents/SCRIPTS/smart-scanner/daemon/target/release/smart-scanner-daemon
+Restart=on-failure
+RestartSec=3
+Environment=DISPLAY=:0.0
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/snap/bin
+Environment=XAUTHORITY=%h/.Xauthority
+
+[Install]
+WantedBy=default.target

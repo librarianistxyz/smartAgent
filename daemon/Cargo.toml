@@ -1,0 +1,16 @@
+[package]
+name = "smart-scanner-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "PC daemon for Smart Scanner: receives QR/barcode scans over Wi-Fi or Bluetooth RFCOMM and opens links or copies barcodes."
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = "symbols"
+lto = true
+codegen-units = 1
+opt-level = 3

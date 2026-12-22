@@ -1,0 +1,20 @@
+[package]
+name = "smart_scanner_core"
+version = "0.1.0"
+edition = "2021"
+description = "Rust NDK core for Smart Scanner: QR/barcode decoding (rxing) + Wi-Fi discovery and HTTP transport."
+
+[lib]
+name = "smart_scanner_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+rxing = { version = "0.8", default-features = false, features = ["encoding_rs"] }
+serde_json = "1"
+
+[profile.release]
+strip = "symbols"
+lto = true
+codegen-units = 1
+opt-level = "z"

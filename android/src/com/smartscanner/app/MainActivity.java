@@ -1,0 +1,1342 @@
+package com.smartscanner.app;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.bluetooth.BluetoothDevice;
+import android.content.ClipData;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.ImageFormat;
+import android.graphics.Matrix;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.SurfaceTexture;
+import android.media.MediaMetadataRetriever;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.hardware.camera2.CameraAccessException;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.MeteringRectangle;
+import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.Image;
+import android.media.ImageReader;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.ParcelFileDescriptor;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.provider.OpenableColumns;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.util.Size;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.ImageButton;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.BufferedInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.URL;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class MainActivity extends Activity implements SensorEventListener {
+    private static final int REQ_PERMISSIONS = 42;
+    private static final int REQ_PICK_FILES = 43;
+    private static final String PREFS = "smart_scanner_prefs";
+    private static final String KEY_HOST = "pc_host";
+    private static final String KEY_BT_MAC = "bt_mac";
+    private static final long SCAN_COOLDOWN_MS = 2200L;
+    private static final float SHAKE_THRESHOLD = 13.5f;
+    private static final long SHAKE_DEBOUNCE_MS = 1600L;
+
+    private enum Tab {
+        HOME, SCAN, SEND, MORE
+    }
+
+    private Tab currentTab = Tab.HOME;
+    private View viewHome;
+    private View viewScan;
+    private View viewSend;
+    private View viewMore;
+    private ImageView navHomeIcon, navScanIcon, navSendIcon, navMoreIcon;
+    private TextView navHomeLabel, navScanLabel, navSendLabel, navMoreLabel;
+
+    private TextureView previewView;
+    private ScannerOverlayView overlayView;
+    private View statusDot;
+    private TextView statusText;
+    private TextView lastFormatText;
+    private TextView lastResultText;
+    private TextView zoomBadge;
+    private TextView engineVersionText;
+    private EditText inputHost;
+    private Button btnModeAuto;
+    private Button btnModeWifi;
+    private Button btnModeBt;
+    private ImageButton btnTorch;
+    private View throwPill;
+    private TextView throwPillText;
+    private TextView throwQueueStatus;
+    private LinearLayout uploadPreviewList;
+
+    private final List<Uri> queuedFiles = new ArrayList<>();
+    private final AtomicBoolean throwingFiles = new AtomicBoolean(false);
+    private SensorManager sensorManager;
+    private Sensor accelSensor;
+    private boolean usingRawAccel = false;
+    private final float[] gravity = new float[]{0f, 0f, 0f};
+    private long lastShakeTime = 0L;
+
+    private final TransportManager transport = new TransportManager();
+    private final ExecutorService netExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService uploadPool = Executors.newFixedThreadPool(4);
+    private final ScheduledExecutorService autoPairScheduler = Executors.newSingleThreadScheduledExecutor();
+    private final AtomicBoolean decodingFrame = new AtomicBoolean(false);
+    private final AtomicBoolean discovering = new AtomicBoolean(false);
+    private volatile boolean wifiReachable = false;
+
+    private CameraDevice cameraDevice;
+    private CameraCaptureSession captureSession;
+    private CaptureRequest.Builder previewRequestBuilder;
+    private ImageReader imageReader;
+    private HandlerThread cameraThread;
+    private Handler cameraHandler;
+    private Size previewSize = new Size(1280, 720);
+    private int sensorOrientation = 90;
+    private boolean torchOn = false;
+    private Rect sensorArraySize;
+    private float maxZoom = 4.0f;
+    private float currentZoom = 1.0f;
+    private int maxAfRegions = 0;
+    private ScaleGestureDetector scaleDetector;
+
+    private String lastPayload = "";
+    private long lastPayloadTime = 0L;
+    private SharedPreferences prefs;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setContentView(R.layout.activity_main);
+
+        prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+
+        viewHome = findViewById(R.id.view_home);
+        viewScan = findViewById(R.id.view_scan);
+        viewSend = findViewById(R.id.view_send);
+        viewMore = findViewById(R.id.view_more);
+        navHomeIcon = findViewById(R.id.nav_home_icon);
+        navScanIcon = findViewById(R.id.nav_scan_icon);
+        navSendIcon = findViewById(R.id.nav_send_icon);
+        navMoreIcon = findViewById(R.id.nav_more_icon);
+        navHomeLabel = findViewById(R.id.nav_home_label);
+        navScanLabel = findViewById(R.id.nav_scan_label);
+        navSendLabel = findViewById(R.id.nav_send_label);
+        navMoreLabel = findViewById(R.id.nav_more_label);
+
+        previewView = findViewById(R.id.camera_preview);
+        overlayView = findViewById(R.id.scanner_overlay);
+        statusDot = findViewById(R.id.status_dot);
+        statusText = findViewById(R.id.status_text);
+        lastFormatText = findViewById(R.id.last_format);
+        lastResultText = findViewById(R.id.last_result);
+        zoomBadge = findViewById(R.id.zoom_badge);
+        engineVersionText = findViewById(R.id.engine_version);
+        inputHost = findViewById(R.id.input_host);
+        btnModeAuto = findViewById(R.id.btn_mode_auto);
+        btnModeWifi = findViewById(R.id.btn_mode_wifi);
+        btnModeBt = findViewById(R.id.btn_mode_bt);
+        btnTorch = findViewById(R.id.btn_torch);
+        throwPill = findViewById(R.id.throw_pill);
+        throwPillText = findViewById(R.id.throw_pill_text);
+        throwQueueStatus = findViewById(R.id.throw_queue_status);
+        uploadPreviewList = findViewById(R.id.upload_preview_list);
+        View statusPill = findViewById(R.id.status_pill);
+        View navHome = findViewById(R.id.nav_home);
+        View navScan = findViewById(R.id.nav_scan);
+        View navSend = findViewById(R.id.nav_send);
+        View navMore = findViewById(R.id.nav_more);
+        Button btnDiscover = findViewById(R.id.btn_discover);
+        Button btnBtPick = findViewById(R.id.btn_bt_pick);
+        Button btnResetZoom = findViewById(R.id.btn_reset_zoom);
+        View btnPickFiles = findViewById(R.id.btn_pick_files);
+        Button btnThrowNow = findViewById(R.id.btn_throw_now);
+        Button btnClearFiles = findViewById(R.id.btn_clear_files);
+        Button btnThrowClearPill = findViewById(R.id.btn_throw_clear_pill);
+
+        sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+        if (sensorManager != null) {
+            accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
+            if (accelSensor == null) {
+                accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                usingRawAccel = true;
+            }
+        }
+
+        String savedHost = prefs.getString(KEY_HOST, "");
+        if (!savedHost.isEmpty()) {
+            inputHost.setText(savedHost);
+            transport.setEndpoint(savedHost);
+        }
+
+        inputHost.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                String val = s.toString().trim();
+                transport.setEndpoint(val);
+                prefs.edit().putString(KEY_HOST, val).apply();
+            }
+        });
+
+        btnModeAuto.setOnClickListener(v -> setMode(TransportManager.Mode.AUTO));
+        btnModeWifi.setOnClickListener(v -> setMode(TransportManager.Mode.WIFI));
+        btnModeBt.setOnClickListener(v -> setMode(TransportManager.Mode.BLUETOOTH));
+        btnTorch.setOnClickListener(v -> toggleTorch());
+        statusPill.setOnClickListener(v -> selectTab(Tab.MORE));
+        navHome.setOnClickListener(v -> selectTab(Tab.HOME));
+        navScan.setOnClickListener(v -> selectTab(Tab.SCAN));
+        navSend.setOnClickListener(v -> selectTab(Tab.SEND));
+        navMore.setOnClickListener(v -> selectTab(Tab.MORE));
+        btnDiscover.setOnClickListener(v -> {
+            wifiReachable = false;
+            discoverPcAsync();
+        });
+        btnBtPick.setOnClickListener(v -> showBluetoothPicker());
+        btnResetZoom.setOnClickListener(v -> {
+            currentZoom = 1.0f;
+            applyZoomAndFocus(true);
+            updateZoomBadge();
+        });
+        btnPickFiles.setOnClickListener(v -> openFilePicker());
+        btnThrowNow.setOnClickListener(v -> throwQueuedFiles());
+        btnClearFiles.setOnClickListener(v -> clearQueuedFiles());
+        btnThrowClearPill.setOnClickListener(v -> clearQueuedFiles());
+        throwPill.setOnClickListener(v -> throwQueuedFiles());
+
+        String ver = NativeScanner.nativeVersion();
+        engineVersionText.setText("Engine: " + ver);
+
+        scaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScale(ScaleGestureDetector detector) {
+                float nextZoom = Math.max(1.0f, Math.min(maxZoom, currentZoom * detector.getScaleFactor()));
+                if (Math.abs(nextZoom - currentZoom) >= 0.02f) {
+                    currentZoom = nextZoom;
+                    applyZoomAndFocus(false);
+                    updateZoomBadge();
+                }
+                return true;
+            }
+
+            @Override
+            public void onScaleEnd(ScaleGestureDetector detector) {
+                applyZoomAndFocus(true);
+            }
+        });
+
+        previewView.setOnTouchListener((v, event) -> {
+            scaleDetector.onTouchEvent(event);
+            if (event.getActionMasked() == MotionEvent.ACTION_UP && !scaleDetector.isInProgress()) {
+                triggerTapFocus(event.getX(), event.getY());
+            }
+            return true;
+        });
+
+        previewView.setSurfaceTextureListener(surfaceListener);
+        requestNeededPermissions();
+        discoverPcAsync();
+        autoReconnectBt();
+        autoPairScheduler.scheduleWithFixedDelay(() -> {
+            if (!wifiReachable && !isFinishing() && !isDestroyed()) {
+                discoverPcAsync();
+            }
+        }, 5, 5, TimeUnit.SECONDS);
+    }
+
+    private void requestNeededPermissions() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+                    || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        Manifest.permission.CAMERA,
+                        Manifest.permission.BLUETOOTH_CONNECT
+                }, REQ_PERMISSIONS);
+            }
+        } else {
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_PERMISSIONS);
+            }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == REQ_PERMISSIONS) {
+            if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                if (currentTab == Tab.SCAN && previewView.isAvailable()) {
+                    openCamera();
+                }
+            } else {
+                Toast.makeText(this, "Camera permission is required to scan codes", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void setMode(TransportManager.Mode mode) {
+        transport.setMode(mode);
+        btnModeAuto.setBackgroundResource(mode == TransportManager.Mode.AUTO ? R.drawable.btn_primary : R.drawable.btn_secondary);
+        btnModeWifi.setBackgroundResource(mode == TransportManager.Mode.WIFI ? R.drawable.btn_primary : R.drawable.btn_secondary);
+        btnModeBt.setBackgroundResource(mode == TransportManager.Mode.BLUETOOTH ? R.drawable.btn_primary : R.drawable.btn_secondary);
+        btnModeAuto.setTextColor(mode == TransportManager.Mode.AUTO ? 0xFFFFFFFF : getColor(R.color.text_primary));
+        btnModeWifi.setTextColor(mode == TransportManager.Mode.WIFI ? 0xFFFFFFFF : getColor(R.color.text_primary));
+        btnModeBt.setTextColor(mode == TransportManager.Mode.BLUETOOTH ? 0xFFFFFFFF : getColor(R.color.text_primary));
+        refreshStatusBanner();
+    }
+
+    private void refreshStatusBanner() {
+        runOnUiThread(() -> {
+            String host = transport.getHost();
+            boolean btOk = transport.getBtClient().isConnected();
+            if (btOk && host != null && !host.isEmpty()) {
+                statusDot.setBackgroundResource(R.drawable.status_dot_green);
+                statusText.setText("Wi-Fi " + host + " • BT " + safeName(transport.getBtClient().getConnectedName()));
+            } else if (host != null && !host.isEmpty()) {
+                statusDot.setBackgroundResource(R.drawable.status_dot_green);
+                statusText.setText("Wi-Fi → " + host + ":" + transport.getPort());
+            } else if (btOk) {
+                statusDot.setBackgroundResource(R.drawable.status_dot_green);
+                statusText.setText("BT → " + safeName(transport.getBtClient().getConnectedName()));
+            } else {
+                statusDot.setBackgroundResource(R.drawable.status_dot_amber);
+                statusText.setText("No PC connected — tap Find PC or BT Pair");
+            }
+        });
+    }
+
+    private static String safeName(String name) {
+        return (name == null || name.isEmpty()) ? "PC" : name;
+    }
+
+    private static String getWifiIpv4Address() {
+        try {
+            for (NetworkInterface nif : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String name = nif.getName();
+                if (name == null || (!name.startsWith("wlan") && !name.startsWith("ap"))) continue;
+                for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        return addr.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private void discoverPcAsync() {
+        if (!discovering.compareAndSet(false, true)) {
+            return;
+        }
+        netExecutor.execute(() -> {
+            try {
+                // First verify saved host if we have one
+                String currentHost = transport.getHost();
+                if (currentHost != null && !currentHost.isEmpty()) {
+                    String ping = NativeScanner.nativePingPc(currentHost, transport.getPort());
+                    if (ping != null && !ping.startsWith("ERR:") && ping.contains("smart-scanner")) {
+                        wifiReachable = true;
+                        refreshStatusBanner();
+                        return;
+                    }
+                }
+
+                String localIp = getWifiIpv4Address();
+                String found = NativeScanner.nativeDiscoverPcInSubnet(900, localIp);
+                if (found != null && !found.isEmpty()) {
+                    String[] parts = found.split("\\|", 2);
+                    String endpoint = parts[0];
+                    String hostname = parts.length > 1 ? parts[1] : "PC";
+                    wifiReachable = true;
+                    transport.setEndpoint(endpoint);
+                    prefs.edit().putString(KEY_HOST, endpoint).apply();
+                    runOnUiThread(() -> {
+                        if (!endpoint.equals(inputHost.getText().toString().trim())) {
+                            inputHost.setText(endpoint);
+                        }
+                        statusDot.setBackgroundResource(R.drawable.status_dot_green);
+                        statusText.setText("Auto-paired " + hostname + " (" + endpoint + ")");
+                    });
+                } else {
+                    wifiReachable = false;
+                    if (!transport.getHost().isEmpty()) {
+                        runOnUiThread(() -> {
+                            statusDot.setBackgroundResource(R.drawable.status_dot_amber);
+                            statusText.setText("Searching for PC on Wi-Fi...");
+                        });
+                    } else {
+                        refreshStatusBanner();
+                    }
+                }
+            } finally {
+                discovering.set(false);
+            }
+        });
+    }
+
+    private void autoReconnectBt() {
+        String mac = prefs.getString(KEY_BT_MAC, "");
+        if (mac.isEmpty()) {
+            return;
+        }
+        netExecutor.execute(() -> {
+            if (transport.getBtClient().connect(mac)) {
+                refreshStatusBanner();
+            }
+        });
+    }
+
+    @SuppressLint("MissingPermission")
+    private void showBluetoothPicker() {
+        List<BluetoothDevice> devices = BluetoothClient.getPairedDevices();
+        if (devices.isEmpty()) {
+            Toast.makeText(this, "No paired Bluetooth devices found. Pair your PC in Android Settings first.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String[] labels = new String[devices.size()];
+        for (int i = 0; i < devices.size(); i++) {
+            BluetoothDevice d = devices.get(i);
+            String name = d.getName();
+            labels[i] = (name != null ? name : "Unknown") + "\n" + d.getAddress();
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Select Paired PC (Bluetooth)")
+                .setItems(labels, (dialog, which) -> {
+                    BluetoothDevice chosen = devices.get(which);
+                    String mac = chosen.getAddress();
+                    prefs.edit().putString(KEY_BT_MAC, mac).apply();
+                    statusText.setText("Connecting BT to " + safeName(chosen.getName()) + "...");
+                    netExecutor.execute(() -> {
+                        boolean ok = transport.getBtClient().connect(mac);
+                        runOnUiThread(() -> {
+                            if (ok) {
+                                Toast.makeText(this, "Bluetooth connected!", Toast.LENGTH_SHORT).show();
+                            } else {
+                                Toast.makeText(this, "Bluetooth connection failed. Is the PC daemon running?", Toast.LENGTH_LONG).show();
+                            }
+                            refreshStatusBanner();
+                        });
+                    });
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void updateZoomBadge() {
+        if (zoomBadge != null) {
+            zoomBadge.setText(String.format(java.util.Locale.US, "%.1fx", currentZoom));
+        }
+    }
+
+    private void selectTab(Tab tab) {
+        currentTab = tab;
+        viewHome.setVisibility(tab == Tab.HOME ? View.VISIBLE : View.GONE);
+        viewScan.setVisibility(tab == Tab.SCAN ? View.VISIBLE : View.GONE);
+        viewSend.setVisibility(tab == Tab.SEND ? View.VISIBLE : View.GONE);
+        viewMore.setVisibility(tab == Tab.MORE ? View.VISIBLE : View.GONE);
+        btnTorch.setVisibility(tab == Tab.SCAN ? View.VISIBLE : View.GONE);
+
+        int active = getColor(R.color.accent_blue);
+        int inactive = getColor(R.color.text_secondary);
+        updateNavItem(navHomeIcon, navHomeLabel, tab == Tab.HOME, active, inactive);
+        updateNavItem(navScanIcon, navScanLabel, tab == Tab.SCAN, active, inactive);
+        updateNavItem(navSendIcon, navSendLabel, tab == Tab.SEND, active, inactive);
+        updateNavItem(navMoreIcon, navMoreLabel, tab == Tab.MORE, active, inactive);
+
+        if (tab == Tab.SCAN) {
+            if (previewView.isAvailable() && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                if (cameraDevice == null) {
+                    openCamera();
+                }
+            }
+        } else {
+            torchOn = false;
+            btnTorch.setColorFilter(getColor(R.color.text_primary));
+            closeCamera();
+        }
+    }
+
+    private static void updateNavItem(ImageView icon, TextView label, boolean selected, int active, int inactive) {
+        int color = selected ? active : inactive;
+        icon.setColorFilter(color);
+        label.setTextColor(color);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (currentTab != Tab.HOME) {
+            selectTab(Tab.HOME);
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    private void toggleTorch() {
+        if (captureSession == null || previewRequestBuilder == null) {
+            return;
+        }
+        torchOn = !torchOn;
+        try {
+            previewRequestBuilder.set(
+                    CaptureRequest.FLASH_MODE,
+                    torchOn ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF
+            );
+            captureSession.setRepeatingRequest(previewRequestBuilder.build(), null, cameraHandler);
+            btnTorch.setColorFilter(getColor(torchOn ? R.color.accent_cyan : R.color.text_primary));
+        } catch (CameraAccessException e) {
+            torchOn = false;
+        }
+    }
+
+    private void vibrateShort() {
+        try {
+            Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (v != null && v.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    v.vibrate(VibrationEffect.createOneShot(45, VibrationEffect.DEFAULT_AMPLITUDE));
+                } else {
+                    v.vibrate(45);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private final TextureView.SurfaceTextureListener surfaceListener = new TextureView.SurfaceTextureListener() {
+        @Override
+        public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+            configureTransform(width, height);
+            if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                openCamera();
+            }
+        }
+
+        @Override
+        public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+            configureTransform(width, height);
+        }
+        @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) { return true; }
+        @Override public void onSurfaceTextureUpdated(SurfaceTexture surface) {}
+    };
+
+    private void startCameraThread() {
+        if (cameraThread == null) {
+            cameraThread = new HandlerThread("SmartScannerCamera");
+            cameraThread.start();
+            cameraHandler = new Handler(cameraThread.getLooper());
+        }
+    }
+
+    private void stopCameraThread() {
+        if (cameraThread != null) {
+            cameraThread.quitSafely();
+            try {
+                cameraThread.join(500);
+            } catch (InterruptedException ignored) {
+            }
+            cameraThread = null;
+            cameraHandler = null;
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void openCamera() {
+        startCameraThread();
+        CameraManager mgr = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+        if (mgr == null) return;
+        try {
+            String backId = null;
+            for (String id : mgr.getCameraIdList()) {
+                CameraCharacteristics c = mgr.getCameraCharacteristics(id);
+                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    backId = id;
+                    Integer orient = c.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                    sensorOrientation = orient != null ? orient : 90;
+                    sensorArraySize = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                    Float maxDigital = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+                    if (maxDigital != null && maxDigital > 1.0f) {
+                        maxZoom = Math.min(4.0f, maxDigital);
+                    }
+                    Integer afRegs = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+                    maxAfRegions = afRegs != null ? afRegs : 0;
+                    StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                    if (map != null) {
+                        previewSize = chooseSize(map.getOutputSizes(ImageFormat.YUV_420_888));
+                    }
+                    break;
+                }
+            }
+            if (backId == null) return;
+
+            imageReader = ImageReader.newInstance(
+                    previewSize.getWidth(),
+                    previewSize.getHeight(),
+                    ImageFormat.YUV_420_888,
+                    2
+            );
+            imageReader.setOnImageAvailableListener(this::onImageAvailable, cameraHandler);
+
+            mgr.openCamera(backId, new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice camera) {
+                    cameraDevice = camera;
+                    startPreviewSession();
+                }
+
+                @Override
+                public void onDisconnected(CameraDevice camera) {
+                    camera.close();
+                    cameraDevice = null;
+                }
+
+                @Override
+                public void onError(CameraDevice camera, int error) {
+                    camera.close();
+                    cameraDevice = null;
+                }
+            }, cameraHandler);
+        } catch (CameraAccessException e) {
+            Toast.makeText(this, "Camera error: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private static Size chooseSize(Size[] choices) {
+        if (choices == null || choices.length == 0) return new Size(1280, 720);
+        Size best = choices[0];
+        int bestDiff = Integer.MAX_VALUE;
+        int targetPixels = 1280 * 720;
+        for (Size s : choices) {
+            int w = s.getWidth();
+            int h = s.getHeight();
+            if (w < 640 || h < 480 || w > 1920) continue;
+            int diff = Math.abs(w * h - targetPixels);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = s;
+            }
+        }
+        return best;
+    }
+
+    private void configureTransform(int viewWidth, int viewHeight) {
+        if (previewView == null || previewSize == null || viewWidth == 0 || viewHeight == 0) {
+            return;
+        }
+        float previewW = (sensorOrientation == 90 || sensorOrientation == 270)
+                ? previewSize.getHeight() : previewSize.getWidth();
+        float previewH = (sensorOrientation == 90 || sensorOrientation == 270)
+                ? previewSize.getWidth() : previewSize.getHeight();
+
+        float scaleX = viewWidth / previewW;
+        float scaleY = viewHeight / previewH;
+        float scale = Math.max(scaleX, scaleY);
+
+        Matrix matrix = new Matrix();
+        float scaledW = previewW * scale;
+        float scaledH = previewH * scale;
+        matrix.setScale(scaledW / viewWidth, scaledH / viewHeight, viewWidth / 2f, viewHeight / 2f);
+        runOnUiThread(() -> previewView.setTransform(matrix));
+    }
+
+    private Rect computeZoomCropRect() {
+        if (sensorArraySize == null) return null;
+        int fullW = sensorArraySize.width();
+        int fullH = sensorArraySize.height();
+        int cropW = Math.round(fullW / currentZoom);
+        int cropH = Math.round(fullH / currentZoom);
+        int left = (fullW - cropW) / 2;
+        int top = (fullH - cropH) / 2;
+        return new Rect(left, top, left + cropW, top + cropH);
+    }
+
+    private void applyAfSettings(CaptureRequest.Builder builder, Rect crop) {
+        builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+        if (crop != null) {
+            builder.set(CaptureRequest.SCALER_CROP_REGION, crop);
+            if (maxAfRegions > 0) {
+                int rw = Math.max(100, crop.width() / 4);
+                int rh = Math.max(100, crop.height() / 4);
+                int cx = crop.centerX();
+                int cy = crop.centerY();
+                Rect afRect = new Rect(
+                        Math.max(crop.left, cx - rw / 2),
+                        Math.max(crop.top, cy - rh / 2),
+                        Math.min(crop.right, cx + rw / 2),
+                        Math.min(crop.bottom, cy + rh / 2)
+                );
+                builder.set(
+                        CaptureRequest.CONTROL_AF_REGIONS,
+                        new MeteringRectangle[]{new MeteringRectangle(afRect, MeteringRectangle.METERING_WEIGHT_MAX)}
+                );
+            }
+        }
+    }
+
+    private void applyZoomAndFocus(boolean triggerRefocus) {
+        if (captureSession == null || previewRequestBuilder == null || cameraHandler == null) return;
+        try {
+            Rect crop = computeZoomCropRect();
+            applyAfSettings(previewRequestBuilder, crop);
+            if (triggerRefocus) {
+                previewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+                captureSession.capture(previewRequestBuilder.build(), null, cameraHandler);
+                previewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+                captureSession.capture(previewRequestBuilder.build(), null, cameraHandler);
+                previewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+            }
+            captureSession.setRepeatingRequest(previewRequestBuilder.build(), null, cameraHandler);
+        } catch (CameraAccessException ignored) {
+        }
+    }
+
+    private void triggerTapFocus(float viewX, float viewY) {
+        if (captureSession == null || previewRequestBuilder == null || cameraHandler == null) return;
+        Rect crop = computeZoomCropRect();
+        if (crop == null || maxAfRegions <= 0 || previewView.getWidth() == 0 || previewView.getHeight() == 0) {
+            applyZoomAndFocus(true);
+            return;
+        }
+        try {
+            float nx = Math.max(0f, Math.min(1f, viewX / previewView.getWidth()));
+            float ny = Math.max(0f, Math.min(1f, viewY / previewView.getHeight()));
+            // Map portrait view coords to 90-deg rotated sensor coords
+            float sx = (sensorOrientation == 90) ? ny : (sensorOrientation == 270 ? 1f - ny : nx);
+            float sy = (sensorOrientation == 90) ? 1f - nx : (sensorOrientation == 270 ? nx : ny);
+            int cx = crop.left + Math.round(sx * crop.width());
+            int cy = crop.top + Math.round(sy * crop.height());
+            int half = Math.max(80, Math.min(crop.width(), crop.height()) / 6);
+            Rect afRect = new Rect(
+                    Math.max(crop.left, cx - half),
+                    Math.max(crop.top, cy - half),
+                    Math.min(crop.right, cx + half),
+                    Math.min(crop.bottom, cy + half)
+            );
+            applyAfSettings(previewRequestBuilder, crop);
+            previewRequestBuilder.set(
+                    CaptureRequest.CONTROL_AF_REGIONS,
+                    new MeteringRectangle[]{new MeteringRectangle(afRect, MeteringRectangle.METERING_WEIGHT_MAX)}
+            );
+            previewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+            captureSession.capture(previewRequestBuilder.build(), null, cameraHandler);
+            previewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+            captureSession.capture(previewRequestBuilder.build(), null, cameraHandler);
+            previewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+            captureSession.setRepeatingRequest(previewRequestBuilder.build(), null, cameraHandler);
+        } catch (CameraAccessException ignored) {
+        }
+    }
+
+    private void startPreviewSession() {
+        if (cameraDevice == null || !previewView.isAvailable()) return;
+        try {
+            configureTransform(previewView.getWidth(), previewView.getHeight());
+            SurfaceTexture texture = previewView.getSurfaceTexture();
+            texture.setDefaultBufferSize(previewSize.getWidth(), previewSize.getHeight());
+            Surface previewSurface = new Surface(texture);
+            Surface readerSurface = imageReader.getSurface();
+
+            previewRequestBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            previewRequestBuilder.addTarget(previewSurface);
+            previewRequestBuilder.addTarget(readerSurface);
+            applyAfSettings(previewRequestBuilder, computeZoomCropRect());
+
+            cameraDevice.createCaptureSession(
+                    Arrays.asList(previewSurface, readerSurface),
+                    new CameraCaptureSession.StateCallback() {
+                        @Override
+                        public void onConfigured(CameraCaptureSession session) {
+                            if (cameraDevice == null) return;
+                            captureSession = session;
+                            try {
+                                captureSession.setRepeatingRequest(
+                                        previewRequestBuilder.build(),
+                                        null,
+                                        cameraHandler
+                                );
+                            } catch (CameraAccessException ignored) {
+                            }
+                        }
+
+                        @Override
+                        public void onConfigureFailed(CameraCaptureSession session) {}
+                    },
+                    cameraHandler
+            );
+        } catch (CameraAccessException ignored) {
+        }
+    }
+
+    private void onImageAvailable(ImageReader reader) {
+        Image image = reader.acquireLatestImage();
+        if (image == null) return;
+        if (!decodingFrame.compareAndSet(false, true)) {
+            image.close();
+            return;
+        }
+        try {
+            Image.Plane yPlane = image.getPlanes()[0];
+            ByteBuffer buffer = yPlane.getBuffer();
+            byte[] yBytes = new byte[buffer.remaining()];
+            buffer.get(yBytes);
+            int width = image.getWidth();
+            int height = image.getHeight();
+            int rowStride = yPlane.getRowStride();
+            int pixelStride = yPlane.getPixelStride();
+            image.close();
+
+            String decoded = NativeScanner.nativeScanYuv(
+                    yBytes, width, height, rowStride, pixelStride, sensorOrientation
+            );
+            if (decoded != null && !decoded.isEmpty()) {
+                handleDecoded(decoded);
+            }
+        } catch (Exception e) {
+            try { image.close(); } catch (Exception ignored) {}
+        } finally {
+            decodingFrame.set(false);
+        }
+    }
+
+    private void handleDecoded(String raw) {
+        int tab = raw.indexOf('\t');
+        final String format = tab > 0 ? raw.substring(0, tab) : "CODE";
+        final String payload = tab > 0 ? raw.substring(tab + 1) : raw;
+
+        long now = System.currentTimeMillis();
+        if (payload.equals(lastPayload) && (now - lastPayloadTime) < SCAN_COOLDOWN_MS) {
+            return;
+        }
+        lastPayload = payload;
+        lastPayloadTime = now;
+
+        vibrateShort();
+        overlayView.triggerSuccessFlash();
+
+        runOnUiThread(() -> {
+            lastFormatText.setText(format);
+            lastResultText.setText(payload);
+        });
+
+        netExecutor.execute(() -> {
+            TransportManager.SendResult res = transport.send(format, payload);
+            runOnUiThread(() -> {
+                if (res.ok) {
+                    statusDot.setBackgroundResource(R.drawable.status_dot_green);
+                    statusText.setText("Sent via " + res.via + " ✓");
+                } else {
+                    statusDot.setBackgroundResource(R.drawable.status_dot_red);
+                    statusText.setText(res.via + ": " + res.detail);
+                }
+            });
+        });
+    }
+
+    private void closeCamera() {
+        if (captureSession != null) {
+            captureSession.close();
+            captureSession = null;
+        }
+        if (cameraDevice != null) {
+            cameraDevice.close();
+            cameraDevice = null;
+        }
+        if (imageReader != null) {
+            imageReader.close();
+            imageReader = null;
+        }
+    }
+
+    private void openFilePicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(intent, REQ_PICK_FILES);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_FILES && resultCode == RESULT_OK && data != null) {
+            synchronized (queuedFiles) {
+                ClipData clip = data.getClipData();
+                if (clip != null) {
+                    for (int i = 0; i < clip.getItemCount(); i++) {
+                        Uri u = clip.getItemAt(i).getUri();
+                        if (u != null && !queuedFiles.contains(u)) {
+                            queuedFiles.add(u);
+                        }
+                    }
+                } else if (data.getData() != null) {
+                    Uri u = data.getData();
+                    if (!queuedFiles.contains(u)) {
+                        queuedFiles.add(u);
+                    }
+                }
+            }
+            selectTab(Tab.SEND);
+            updateThrowUi();
+            updateShakeListener();
+        }
+    }
+
+    private void clearQueuedFiles() {
+        synchronized (queuedFiles) {
+            queuedFiles.clear();
+        }
+        updateThrowUi();
+        updateShakeListener();
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 0) return "Unknown size";
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024L * 1024L) return String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+        return String.format(java.util.Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    private Bitmap loadPreviewBitmap(Uri uri) {
+        String mime = getContentResolver().getType(uri);
+        if (mime == null) mime = "";
+        try {
+            if (Build.VERSION.SDK_INT >= 29 && (mime.startsWith("image/") || mime.startsWith("video/"))) {
+                return getContentResolver().loadThumbnail(uri, new Size(160, 160), null);
+            }
+        } catch (Exception ignored) {
+        }
+        if (mime.startsWith("image/")) {
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = 4;
+                return BitmapFactory.decodeStream(is, null, opts);
+            } catch (Exception ignored) {
+            }
+        } else if (mime.startsWith("video/")) {
+            MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+            try {
+                mmr.setDataSource(this, uri);
+                return mmr.getFrameAtTime(0);
+            } catch (Exception ignored) {
+            } finally {
+                try { mmr.release(); } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private void updateThrowUi() {
+        final List<Uri> snapshot;
+        synchronized (queuedFiles) {
+            snapshot = new ArrayList<>(queuedFiles);
+        }
+        final int count = snapshot.size();
+        runOnUiThread(() -> {
+            uploadPreviewList.removeAllViews();
+            if (count == 0) {
+                throwPill.setVisibility(View.GONE);
+                throwQueueStatus.setText("No files queued yet");
+            } else {
+                String label = count + (count == 1 ? " file ready" : " files ready");
+                throwPill.setVisibility(View.VISIBLE);
+                throwPillText.setText(label + " — Shake phone to throw!");
+                throwQueueStatus.setText(label + ". Shake phone or tap Throw Now.");
+
+                float dp = getResources().getDisplayMetrics().density;
+                int pad = Math.round(10 * dp);
+                int thumbPx = Math.round(52 * dp);
+                int marginBottom = Math.round(8 * dp);
+
+                for (Uri uri : snapshot) {
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setBackgroundResource(R.drawable.card_bg);
+                    row.setPadding(pad, pad, pad, pad);
+                    LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                    );
+                    rowLp.bottomMargin = marginBottom;
+                    row.setLayoutParams(rowLp);
+
+                    ImageView thumb = new ImageView(this);
+                    LinearLayout.LayoutParams thumbLp = new LinearLayout.LayoutParams(thumbPx, thumbPx);
+                    thumb.setLayoutParams(thumbLp);
+                    thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    thumb.setBackgroundResource(R.drawable.btn_secondary);
+                    thumb.setImageResource(R.drawable.ic_folder);
+                    thumb.setColorFilter(getColor(R.color.accent_blue));
+                    row.addView(thumb);
+
+                    LinearLayout info = new LinearLayout(this);
+                    info.setOrientation(LinearLayout.VERTICAL);
+                    LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    infoLp.leftMargin = Math.round(12 * dp);
+                    infoLp.rightMargin = Math.round(8 * dp);
+                    info.setLayoutParams(infoLp);
+
+                    TextView nameTv = new TextView(this);
+                    nameTv.setText(queryDisplayName(uri));
+                    nameTv.setTextColor(getColor(R.color.text_primary));
+                    nameTv.setTextSize(13f);
+                    nameTv.setSingleLine(true);
+                    info.addView(nameTv);
+
+                    TextView sizeTv = new TextView(this);
+                    sizeTv.setText(formatBytes(queryFileSize(uri)));
+                    sizeTv.setTextColor(getColor(R.color.text_secondary));
+                    sizeTv.setTextSize(11f);
+                    info.addView(sizeTv);
+
+                    row.addView(info);
+
+                    Button removeBtn = new Button(this);
+                    removeBtn.setText("✕");
+                    removeBtn.setTextSize(12f);
+                    removeBtn.setTextColor(getColor(R.color.text_secondary));
+                    removeBtn.setBackgroundResource(R.drawable.btn_secondary);
+                    removeBtn.setPadding(0, 0, 0, 0);
+                    int btnPx = Math.round(30 * dp);
+                    removeBtn.setLayoutParams(new LinearLayout.LayoutParams(btnPx, btnPx));
+                    removeBtn.setOnClickListener(v -> {
+                        synchronized (queuedFiles) {
+                            queuedFiles.remove(uri);
+                        }
+                        updateThrowUi();
+                        updateShakeListener();
+                    });
+                    row.addView(removeBtn);
+
+                    uploadPreviewList.addView(row);
+
+                    uploadPool.submit(() -> {
+                        Bitmap bmp = loadPreviewBitmap(uri);
+                        if (bmp != null) {
+                            runOnUiThread(() -> {
+                                thumb.clearColorFilter();
+                                thumb.setImageBitmap(bmp);
+                            });
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void updateShakeListener() {
+        if (sensorManager == null || accelSensor == null) return;
+        boolean hasFiles;
+        synchronized (queuedFiles) {
+            hasFiles = !queuedFiles.isEmpty();
+        }
+        sensorManager.unregisterListener(this);
+        if (hasFiles) {
+            sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_GAME);
+        }
+    }
+
+    @Override
+    public void onSensorChanged(SensorEvent event) {
+        if (event.sensor == null) return;
+        float ax = event.values[0];
+        float ay = event.values[1];
+        float az = event.values[2];
+        if (usingRawAccel) {
+            final float alpha = 0.8f;
+            gravity[0] = alpha * gravity[0] + (1 - alpha) * ax;
+            gravity[1] = alpha * gravity[1] + (1 - alpha) * ay;
+            gravity[2] = alpha * gravity[2] + (1 - alpha) * az;
+            ax -= gravity[0];
+            ay -= gravity[1];
+            az -= gravity[2];
+        }
+        double mag = Math.sqrt(ax * ax + ay * ay + az * az);
+        long now = System.currentTimeMillis();
+        if (!throwingFiles.get() && mag >= SHAKE_THRESHOLD && (now - lastShakeTime) > SHAKE_DEBOUNCE_MS) {
+            lastShakeTime = now;
+            throwQueuedFiles();
+        }
+    }
+
+    @Override
+    public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+
+    private String queryDisplayName(Uri uri) {
+        String name = null;
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                name = c.getString(0);
+            }
+        } catch (Exception ignored) {
+        }
+        if (name == null || name.isEmpty()) {
+            String last = uri.getLastPathSegment();
+            name = (last != null && !last.isEmpty()) ? last : "file.bin";
+        }
+        return name;
+    }
+
+    private long queryFileSize(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                return c.getLong(0);
+            }
+        } catch (Exception ignored) {
+        }
+        return -1L;
+    }
+
+    private void throwQueuedFiles() {
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) {
+            runOnUiThread(() -> Toast.makeText(this, "PC not connected on Wi-Fi yet", Toast.LENGTH_SHORT).show());
+            return;
+        }
+        if (!throwingFiles.compareAndSet(false, true)) {
+            return;
+        }
+
+        final List<Uri> batch;
+        synchronized (queuedFiles) {
+            if (queuedFiles.isEmpty()) {
+                throwingFiles.set(false);
+                return;
+            }
+            batch = new ArrayList<>(queuedFiles);
+            queuedFiles.clear();
+        }
+
+        // Immediately clear queue UI and stop shake listener while throw is in progress
+        updateThrowUi();
+        updateShakeListener();
+        vibrateShort();
+        overlayView.triggerSuccessFlash();
+
+        final int port = transport.getPort();
+        final int totalCount = batch.size();
+        final List<Uri> failedUris = Collections.synchronizedList(new ArrayList<>());
+
+        runOnUiThread(() -> {
+            statusDot.setBackgroundResource(R.drawable.status_dot_amber);
+            statusText.setText("Throwing " + totalCount + (totalCount == 1 ? " file..." : " files..."));
+        });
+
+        netExecutor.execute(() -> {
+            final AtomicInteger sent = new AtomicInteger(0);
+            final StringBuilder lastErr = new StringBuilder();
+            List<Future<?>> futures = new ArrayList<>();
+            try {
+                for (int i = 0; i < batch.size(); i++) {
+                    final Uri uri = batch.get(i);
+                    final String filename = queryDisplayName(uri);
+                    final long size = queryFileSize(uri);
+                    final String idemKey = UUID.randomUUID().toString();
+                    futures.add(uploadPool.submit(() -> {
+                        boolean uploaded = false;
+                        // Fast path: zero-copy Rust NDK FD streaming (512 KB TCP_NODELAY)
+                        try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
+                            if (pfd != null) {
+                                long fdSize = size >= 0 ? size : pfd.getStatSize();
+                                if (fdSize >= 0) {
+                                    int detachedFd = pfd.detachFd();
+                                    String res = NativeScanner.nativeSendFileFd(
+                                            host, port, "", filename, idemKey, detachedFd, fdSize
+                                    );
+                                    if ("OK".equals(res)) {
+                                        sent.incrementAndGet();
+                                        uploaded = true;
+                                    } else {
+                                        failedUris.add(uri);
+                                        synchronized (lastErr) {
+                                            lastErr.setLength(0);
+                                            lastErr.append(res != null ? res : "native upload error");
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        }
+
+                        if (!uploaded) {
+                            // Fallback for virtual documents without a seekable FD
+                            HttpURLConnection conn = null;
+                            try {
+                                URL url = new URL("http://" + host + ":" + port + "/upload");
+                                conn = (HttpURLConnection) url.openConnection();
+                                conn.setRequestMethod("POST");
+                                conn.setDoOutput(true);
+                                conn.setConnectTimeout(4000);
+                                conn.setReadTimeout(60000);
+                                conn.setRequestProperty("X-File-Name", filename);
+                                conn.setRequestProperty("X-Idempotency-Key", idemKey);
+                                conn.setRequestProperty("Content-Type", "application/octet-stream");
+                                if (size >= 0) {
+                                    conn.setFixedLengthStreamingMode(size);
+                                } else {
+                                    conn.setChunkedStreamingMode(256 * 1024);
+                                }
+
+                                try (InputStream is = new BufferedInputStream(getContentResolver().openInputStream(uri));
+                                     OutputStream os = conn.getOutputStream()) {
+                                    byte[] buf = new byte[256 * 1024];
+                                    int n;
+                                    while ((n = is.read(buf)) != -1) {
+                                        os.write(buf, 0, n);
+                                    }
+                                    os.flush();
+                                }
+                                int code = conn.getResponseCode();
+                                if (code >= 200 && code < 300) {
+                                    sent.incrementAndGet();
+                                } else {
+                                    failedUris.add(uri);
+                                    synchronized (lastErr) {
+                                        lastErr.setLength(0);
+                                        lastErr.append("HTTP ").append(code);
+                                    }
+                                }
+                            } catch (Exception e) {
+                                failedUris.add(uri);
+                                synchronized (lastErr) {
+                                    lastErr.setLength(0);
+                                    lastErr.append(e.getMessage() != null ? e.getMessage() : "upload error");
+                                }
+                            } finally {
+                                if (conn != null) conn.disconnect();
+                            }
+                        }
+                    }));
+                }
+
+                for (Future<?> f : futures) {
+                    try {
+                        f.get();
+                    } catch (Exception ignored) {
+                    }
+                }
+            } finally {
+                if (!failedUris.isEmpty()) {
+                    synchronized (queuedFiles) {
+                        for (Uri u : failedUris) {
+                            if (!queuedFiles.contains(u)) {
+                                queuedFiles.add(u);
+                            }
+                        }
+                    }
+                }
+                throwingFiles.set(false);
+                updateThrowUi();
+                updateShakeListener();
+            }
+
+            final int okCount = sent.get();
+            final String errMsg = lastErr.toString();
+            if (failedUris.isEmpty()) {
+                vibrateShort();
+                runOnUiThread(() -> {
+                    statusDot.setBackgroundResource(R.drawable.status_dot_green);
+                    statusText.setText("Threw " + okCount + (okCount == 1 ? " file to PC ✓" : " files to PC ✓"));
+                    lastFormatText.setText("FILE");
+                    lastResultText.setText("Saved to PC ~/Downloads/SmartScanner");
+                });
+            } else {
+                runOnUiThread(() -> {
+                    statusDot.setBackgroundResource(R.drawable.status_dot_red);
+                    statusText.setText("Sent " + okCount + "/" + totalCount + ": " + errMsg);
+                });
+            }
+        });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (currentTab == Tab.SCAN && previewView.isAvailable() && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            openCamera();
+        }
+        discoverPcAsync();
+        updateShakeListener();
+    }
+
+    @Override
+    protected void onPause() {
+        if (sensorManager != null) {
+            sensorManager.unregisterListener(this);
+        }
+        closeCamera();
+        stopCameraThread();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        closeCamera();
+        stopCameraThread();
+        transport.getBtClient().close();
+        autoPairScheduler.shutdownNow();
+        uploadPool.shutdownNow();
+        netExecutor.shutdownNow();
+        super.onDestroy();
+    }
+}
