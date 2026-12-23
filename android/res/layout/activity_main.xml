@@ -289,6 +289,155 @@
                         android:layout_marginBottom="10dp" />
 
                     <Button
+                        android:id="@+id/btn_live_pc"
+                        android:layout_width="match_parent"
+                        android:layout_height="42dp"
+                        android:text="Live PC"
+                        android:textAllCaps="false"
+                        android:textSize="13sp"
+                        android:textStyle="bold"
+                        android:textColor="@color/text_primary"
+                        android:background="@drawable/btn_secondary"
+                        android:layout_marginBottom="8dp" />
+
+                    <!-- Expandable Live PC Mirror & Control -->
+                    <LinearLayout
+                        android:id="@+id/live_pc_panel"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="gone"
+                        android:layout_marginBottom="10dp">
+
+                        <ScrollView
+                            android:id="@+id/pc_v_scroll"
+                            android:layout_width="match_parent"
+                            android:layout_height="220dp"
+                            android:background="@drawable/terminal_bg"
+                            android:nestedScrollingEnabled="true"
+                            android:padding="4dp"
+                            android:layout_marginBottom="8dp">
+
+                            <HorizontalScrollView
+                                android:id="@+id/pc_h_scroll"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:fillViewport="true"
+                                android:nestedScrollingEnabled="true">
+
+                                <ImageView
+                                    android:id="@+id/pc_screen_view"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="210dp"
+                                    android:scaleType="fitCenter"
+                                    android:adjustViewBounds="true"
+                                    android:contentDescription="Live PC Screen" />
+                            </HorizontalScrollView>
+                        </ScrollView>
+
+                        <!-- Touch & Scroll Controls -->
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal"
+                            android:layout_marginBottom="8dp">
+
+                            <Button
+                                android:id="@+id/btn_pc_wake"
+                                android:layout_width="0dp"
+                                android:layout_height="34dp"
+                                android:layout_weight="1"
+                                android:text="Wake"
+                                android:textAllCaps="false"
+                                android:textSize="11sp"
+                                android:textColor="#FFFFFF"
+                                android:background="@drawable/btn_primary" />
+
+                            <Button
+                                android:id="@+id/btn_pc_rclick"
+                                android:layout_width="0dp"
+                                android:layout_height="34dp"
+                                android:layout_weight="1"
+                                android:layout_marginStart="5dp"
+                                android:text="R-Click"
+                                android:textAllCaps="false"
+                                android:textSize="11sp"
+                                android:textColor="@color/text_primary"
+                                android:background="@drawable/btn_secondary" />
+
+                            <Button
+                                android:id="@+id/btn_pc_scroll_up"
+                                android:layout_width="0dp"
+                                android:layout_height="34dp"
+                                android:layout_weight="0.7"
+                                android:layout_marginStart="5dp"
+                                android:text="▲"
+                                android:textSize="11sp"
+                                android:textColor="@color/text_primary"
+                                android:background="@drawable/btn_secondary" />
+
+                            <Button
+                                android:id="@+id/btn_pc_scroll_down"
+                                android:layout_width="0dp"
+                                android:layout_height="34dp"
+                                android:layout_weight="0.7"
+                                android:layout_marginStart="5dp"
+                                android:text="▼"
+                                android:textSize="11sp"
+                                android:textColor="@color/text_primary"
+                                android:background="@drawable/btn_secondary" />
+
+                            <Button
+                                android:id="@+id/btn_pc_zoom"
+                                android:layout_width="0dp"
+                                android:layout_height="34dp"
+                                android:layout_weight="1"
+                                android:layout_marginStart="5dp"
+                                android:text="Zoom 1x"
+                                android:textAllCaps="false"
+                                android:textSize="11sp"
+                                android:textColor="@color/text_primary"
+                                android:background="@drawable/btn_secondary" />
+                        </LinearLayout>
+
+                        <!-- Wake & Unlock Password / Quick Type -->
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal"
+                            android:gravity="center_vertical">
+
+                            <EditText
+                                android:id="@+id/input_pc_unlock"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_weight="1"
+                                android:hint="Password to unlock PC..."
+                                android:textColor="@color/text_primary"
+                                android:textColorHint="@color/text_secondary"
+                                android:textSize="12sp"
+                                android:inputType="textPassword"
+                                android:singleLine="true"
+                                android:paddingStart="10dp"
+                                android:paddingEnd="10dp"
+                                android:background="@drawable/btn_secondary" />
+
+                            <Button
+                                android:id="@+id/btn_pc_unlock"
+                                android:layout_width="wrap_content"
+                                android:layout_height="40dp"
+                                android:layout_marginStart="6dp"
+                                android:text="Unlock ↵"
+                                android:textAllCaps="false"
+                                android:textSize="12sp"
+                                android:textColor="#FFFFFF"
+                                android:background="@drawable/btn_primary"
+                                android:paddingStart="12dp"
+                                android:paddingEnd="12dp" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <Button
                         android:id="@+id/btn_live_typing"
                         android:layout_width="match_parent"
                         android:layout_height="42dp"

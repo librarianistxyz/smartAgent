@@ -115,11 +115,22 @@ struct ClipboardState {
     origin: String,
 }
 
+#[derive(Clone, Serialize)]
+struct InboxItem {
+    id: u64,
+    filename: String,
+    size: u64,
+    #[serde(skip_serializing)]
+    path: PathBuf,
+}
+
 struct AppState {
     config: Config,
     deduper: Mutex<Deduper>,
     upload_keys: Mutex<HashMap<String, Instant>>,
     clipboard: Mutex<ClipboardState>,
+    inbox: Mutex<Vec<InboxItem>>,
+    next_inbox_id: Mutex<u64>,
 }
 
 fn detect_hostname() -> String {
@@ -347,6 +358,173 @@ fn send_terminal_input(key: Option<&str>, text: Option<&str>) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+fn get_display_geometry(display: &str) -> (i32, i32) {
+    if let Ok(out) = Command::new("xdotool")
+        .env("DISPLAY", display)
+        .arg("getdisplaygeometry")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let mut it = s.split_whitespace();
+            if let (Some(w), Some(h)) = (
+                it.next().and_then(|v| v.parse::<i32>().ok()),
+                it.next().and_then(|v| v.parse::<i32>().ok()),
+            ) {
+                if w > 0 && h > 0 {
+                    return (w, h);
+                }
+            }
+        }
+    }
+    (1280, 800)
+}
+
+fn capture_screen_jpeg(target_w: u32) -> Result<(Vec<u8>, i32, i32), String> {
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+    let (w, h) = get_display_geometry(&display);
+    let size_arg = format!("{}x{}", w, h);
+    let scale_arg = format!("scale={}:-1", target_w.clamp(320, 1280));
+    let out = Command::new("ffmpeg")
+        .env("DISPLAY", &display)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "x11grab",
+            "-draw_mouse",
+            "1",
+            "-video_size",
+            &size_arg,
+            "-i",
+            &display,
+            "-frames:v",
+            "1",
+            "-vf",
+            &scale_arg,
+            "-q:v",
+            "8",
+            "-f",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("ffmpeg failed: {}", e))?;
+    if !out.status.success() || out.stdout.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("ffmpeg screen grab failed: {}", err.trim()));
+    }
+    Ok((out.stdout, w, h))
+}
+
+fn control_mouse(action: &str, nx: f64, ny: f64) -> Result<(), String> {
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+    let (w, h) = get_display_geometry(&display);
+    let x = ((nx.clamp(0.0, 1.0)) * (w as f64)).round() as i32;
+    let y = ((ny.clamp(0.0, 1.0)) * (h as f64)).round() as i32;
+    let xs = x.to_string();
+    let ys = y.to_string();
+
+    let mut args: Vec<&str> = vec!["mousemove", "--sync", &xs, &ys];
+    match action {
+        "click" => {
+            args.push("click");
+            args.push("1");
+        }
+        "rclick" => {
+            args.push("click");
+            args.push("3");
+        }
+        "dclick" => {
+            args.push("click");
+            args.push("--repeat");
+            args.push("2");
+            args.push("1");
+        }
+        "scroll_up" => {
+            args.push("click");
+            args.push("--repeat");
+            args.push("3");
+            args.push("4");
+        }
+        "scroll_down" => {
+            args.push("click");
+            args.push("--repeat");
+            args.push("3");
+            args.push("5");
+        }
+        "move" => {}
+        other => return Err(format!("unknown mouse action: {}", other)),
+    }
+
+    let status = Command::new("xdotool")
+        .env("DISPLAY", &display)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("xdotool mouse failed: {}", e))?;
+    if !status.success() {
+        return Err(format!("xdotool mouse exited with {}", status));
+    }
+    Ok(())
+}
+
+fn wake_and_unlock(password: Option<&str>, unlock_session: bool) -> Result<(), String> {
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+    let _ = Command::new("xset")
+        .env("DISPLAY", &display)
+        .args(["dpms", "force", "on"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("xdotool")
+        .env("DISPLAY", &display)
+        .args(["key", "Shift_L"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    if unlock_session {
+        let _ = Command::new("loginctl")
+            .arg("unlock-session")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    if let Some(pw) = password {
+        if !pw.is_empty() {
+            thread::sleep(Duration::from_millis(250));
+            type_on_pc(Some(pw), None)?;
+            thread::sleep(Duration::from_millis(80));
+            type_on_pc(None, Some("Return"))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_jpeg_response(stream: &mut TcpStream, body: &[u8], w: i32, h: i32) {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Screen-Width: {}\r\nX-Screen-Height: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        body.len(),
+        w,
+        h
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
 }
 
 fn type_on_pc(text: Option<&str>, key: Option<&str>) -> Result<(), String> {
@@ -858,6 +1036,190 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
+    if method == "GET" && path.starts_with("/inbox/file") {
+        let id: u64 = path
+            .split_once("id=")
+            .and_then(|(_, rest)| rest.split('&').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let item_opt = {
+            let inbox = state.inbox.lock().unwrap();
+            inbox.iter().find(|it| it.id == id).cloned()
+        };
+        let Some(item) = item_opt else {
+            write_http_response(&mut stream, "404 Not Found", r#"{"ok":false,"error":"not found"}"#);
+            return;
+        };
+        let Ok(mut file) = File::open(&item.path) else {
+            write_http_response(&mut stream, "404 Not Found", r#"{"ok":false,"error":"file unreadable"}"#);
+            return;
+        };
+        let size = file.metadata().map(|m| m.len()).unwrap_or(item.size);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-File-Name: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            size,
+            item.filename.replace(['\r', '\n'], "_")
+        );
+        if stream.write_all(header.as_bytes()).is_err() {
+            return;
+        }
+        let mut buf = vec![0u8; 512 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stream.flush();
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/inbox") {
+        let inbox = state.inbox.lock().unwrap();
+        let body = serde_json::json!({
+            "ok": true,
+            "items": *inbox,
+        })
+        .to_string();
+        write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/inbox/ack") {
+        let id: u64 = path
+            .split_once("id=")
+            .and_then(|(_, rest)| rest.split('&').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut inbox = state.inbox.lock().unwrap();
+        let before = inbox.len();
+        inbox.retain(|it| it.id != id);
+        let removed = before != inbox.len();
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            &serde_json::json!({"ok": true, "removed": removed}).to_string(),
+        );
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/pc-send") {
+        let capped = (content_length as usize).min(16 * 1024);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            let _ = reader.read_exact(&mut buf);
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        let raw_path = val.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let file_path = PathBuf::from(raw_path);
+        let Ok(meta) = fs::metadata(&file_path) else {
+            write_http_response(&mut stream, "404 Not Found", r#"{"ok":false,"error":"file not found"}"#);
+            return;
+        };
+        if !meta.is_file() {
+            write_http_response(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"not a regular file"}"#);
+            return;
+        }
+        let filename = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(sanitize_filename)
+            .unwrap_or_else(|| "file.bin".to_string());
+        let id = {
+            let mut next = state.next_inbox_id.lock().unwrap();
+            let cur = *next;
+            *next = cur.saturating_add(1);
+            cur
+        };
+        let item = InboxItem {
+            id,
+            filename: filename.clone(),
+            size: meta.len(),
+            path: file_path,
+        };
+        state.inbox.lock().unwrap().push(item);
+        println!(
+            "[{}] PUSH (pc -> phone) #{} {} ({})",
+            timestamp(),
+            id,
+            filename,
+            format_bytes(meta.len())
+        );
+        let body = serde_json::json!({
+            "ok": true,
+            "id": id,
+            "filename": filename,
+            "size": meta.len(),
+        })
+        .to_string();
+        write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/screen") {
+        let target_w: u32 = path
+            .split_once("w=")
+            .and_then(|(_, rest)| rest.split('&').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(840);
+        match capture_screen_jpeg(target_w) {
+            Ok((jpeg, w, h)) => write_jpeg_response(&mut stream, &jpeg, w, h),
+            Err(e) => {
+                let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                write_http_response(&mut stream, "500 Internal Server Error", &body);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/mouse") {
+        let capped = (content_length as usize).min(4096);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            let _ = reader.read_exact(&mut buf);
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("click");
+        let nx = val.get("nx").and_then(|v| v.as_f64()).unwrap_or(0.5);
+        let ny = val.get("ny").and_then(|v| v.as_f64()).unwrap_or(0.5);
+        match control_mouse(action, nx, ny) {
+            Ok(()) => write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#),
+            Err(e) => {
+                let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                write_http_response(&mut stream, "500 Internal Server Error", &body);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/wake") {
+        let capped = (content_length as usize).min(4096);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            let _ = reader.read_exact(&mut buf);
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        let pw = val.get("password").and_then(|v| v.as_str());
+        let unlock = val.get("unlock").and_then(|v| v.as_bool()).unwrap_or(false);
+        match wake_and_unlock(pw, unlock) {
+            Ok(()) => write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#),
+            Err(e) => {
+                let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                write_http_response(&mut stream, "500 Internal Server Error", &body);
+            }
+        }
+        return;
+    }
+
     if method == "GET" && path.starts_with("/terminal") {
         let source = path
             .split_once("source=")
@@ -1358,6 +1720,8 @@ fn main() {
             seq: 0,
             origin: "pc".to_string(),
         }),
+        inbox: Mutex::new(Vec::new()),
+        next_inbox_id: Mutex::new(1),
         config,
     });
 
