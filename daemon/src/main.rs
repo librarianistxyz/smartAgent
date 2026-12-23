@@ -131,6 +131,7 @@ struct AppState {
     clipboard: Mutex<ClipboardState>,
     inbox: Mutex<Vec<InboxItem>>,
     next_inbox_id: Mutex<u64>,
+    bio_sessions: Mutex<HashMap<String, TcpStream>>,
 }
 
 fn detect_hostname() -> String {
@@ -1036,6 +1037,79 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
+    if method == "GET" && path.starts_with("/bio/challenge") {
+        let addr: std::net::SocketAddr = "127.0.0.1:29422".parse().unwrap();
+        let Ok(mut bio_stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+            write_http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                r#"{"ok":false,"error":"pcgdm-biounlock not running on 29422"}"#,
+            );
+            return;
+        };
+        let _ = bio_stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = bio_stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut bio_reader = BufReader::new(bio_stream.try_clone().unwrap());
+        let mut line = String::new();
+        if bio_reader.read_line(&mut line).unwrap_or(0) == 0 || !line.starts_with("CHALLENGE:") {
+            write_http_response(
+                &mut stream,
+                "502 Bad Gateway",
+                r#"{"ok":false,"error":"no challenge from biounlock"}"#,
+            );
+            return;
+        }
+        let nonce = line["CHALLENGE:".len()..].trim().to_string();
+        {
+            let mut map = state.bio_sessions.lock().unwrap();
+            if map.len() > 16 {
+                map.clear();
+            }
+            map.insert(nonce.clone(), bio_stream);
+        }
+        let body = serde_json::json!({"ok": true, "nonce": nonce}).to_string();
+        write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/bio/auth") {
+        let capped = (content_length as usize).min(4096);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            let _ = reader.read_exact(&mut buf);
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        let nonce = val.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+        let auth = val.get("auth").and_then(|v| v.as_str()).unwrap_or("");
+        let bio_opt = state.bio_sessions.lock().unwrap().remove(nonce);
+        let Some(mut bio_stream) = bio_opt else {
+            write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"ok":false,"error":"expired or unknown nonce"}"#,
+            );
+            return;
+        };
+        let msg = format!("AUTH:{}\n", auth);
+        if bio_stream.write_all(msg.as_bytes()).is_err() || bio_stream.flush().is_err() {
+            write_http_response(
+                &mut stream,
+                "502 Bad Gateway",
+                r#"{"ok":false,"error":"failed writing to biounlock"}"#,
+            );
+            return;
+        }
+        let mut bio_reader = BufReader::new(bio_stream);
+        let mut reply = String::new();
+        let _ = bio_reader.read_line(&mut reply);
+        let trimmed = reply.trim();
+        let ok = trimmed == "OK";
+        let resp = serde_json::json!({"ok": ok, "reply": trimmed}).to_string();
+        write_http_response(&mut stream, if ok { "200 OK" } else { "401 Unauthorized" }, &resp);
+        return;
+    }
+
     if method == "GET" && path.starts_with("/inbox/file") {
         let id: u64 = path
             .split_once("id=")
@@ -1453,6 +1527,58 @@ fn run_udp_discovery(state: Arc<AppState>) {
     }
 }
 
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 63] as char);
+        out.push(TABLE[(n >> 12) & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for quad in clean.chunks(4) {
+        let a = val(quad[0]).ok_or("invalid b64")?;
+        let b = val(quad[1]).ok_or("invalid b64")?;
+        let c = if quad[2] == b'=' { 0 } else { val(quad[2]).ok_or("invalid b64")? };
+        let d = if quad[3] == b'=' { 0 } else { val(quad[3]).ok_or("invalid b64")? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if quad[2] != b'=' {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if quad[3] != b'=' {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(target_os = "linux")]
 mod bluetooth {
     use super::*;
@@ -1580,11 +1706,21 @@ mod bluetooth {
                     Err(_) => return,
                 };
                 println!("[{}] BT   client connected", timestamp());
-                let reader = BufReader::new(read_file);
-                for line in reader.lines() {
-                    match line {
-                        Ok(text) => {
-                            let trimmed = text.trim();
+                struct BtUpload {
+                    file: BufWriter<File>,
+                    path: PathBuf,
+                    filename: String,
+                    bytes: u64,
+                }
+                let mut bt_uploads: HashMap<String, BtUpload> = HashMap::new();
+                let mut reader = BufReader::new(read_file);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
                             if trimmed.is_empty() {
                                 continue;
                             }
@@ -1597,6 +1733,177 @@ mod bluetooth {
                                 let _ = writeln!(file, "{}", pong);
                                 let _ = file.flush();
                                 continue;
+                            }
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                                if let Some(cmd) = val.get("cmd").and_then(|v| v.as_str()) {
+                                    let out_json = match cmd {
+                                        "type" => {
+                                            let text = val.get("text").and_then(|v| v.as_str());
+                                            let key = val.get("key").and_then(|v| v.as_str());
+                                            match type_on_pc(text, key) {
+                                                Ok(()) => serde_json::json!({"ok": true}),
+                                                Err(e) => serde_json::json!({"ok": false, "error": e}),
+                                            }
+                                        }
+                                        "clip_get" => {
+                                            let since = val.get("since").and_then(|v| v.as_u64()).unwrap_or(0);
+                                            let clip = state_clone.clipboard.lock().unwrap();
+                                            let changed = clip.seq > since && !clip.text.is_empty();
+                                            if changed {
+                                                serde_json::json!({
+                                                    "ok": true,
+                                                    "seq": clip.seq,
+                                                    "changed": true,
+                                                    "origin": clip.origin,
+                                                    "text": clip.text,
+                                                })
+                                            } else {
+                                                serde_json::json!({
+                                                    "ok": true,
+                                                    "seq": clip.seq,
+                                                    "changed": false,
+                                                })
+                                            }
+                                        }
+                                        "clip_set" => {
+                                            let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                            if text.is_empty() {
+                                                serde_json::json!({"ok": false, "error": "empty"})
+                                            } else {
+                                                let seq = {
+                                                    let mut clip = state_clone.clipboard.lock().unwrap();
+                                                    if clip.text != text {
+                                                        clip.text = text.to_string();
+                                                        clip.seq = clip.seq.saturating_add(1);
+                                                        clip.origin = "phone".to_string();
+                                                    }
+                                                    clip.seq
+                                                };
+                                                let _ = copy_to_clipboard(text);
+                                                println!("[{}] CLIP (bt phone -> pc) {} chars", timestamp(), text.chars().count());
+                                                serde_json::json!({"ok": true, "seq": seq})
+                                            }
+                                        }
+                                        "term_get" => {
+                                            let source = val.get("source").and_then(|v| v.as_str()).unwrap_or("tmux");
+                                            match capture_terminal(source) {
+                                                Ok((session, output)) => serde_json::json!({
+                                                    "ok": true,
+                                                    "session": session,
+                                                    "output": output,
+                                                }),
+                                                Err(e) => serde_json::json!({"ok": false, "error": e}),
+                                            }
+                                        }
+                                        "term_key" => {
+                                            let key = val.get("key").and_then(|v| v.as_str());
+                                            let text = val.get("text").and_then(|v| v.as_str());
+                                            match send_terminal_input(key, text) {
+                                                Ok(()) => serde_json::json!({"ok": true}),
+                                                Err(e) => serde_json::json!({"ok": false, "error": e}),
+                                            }
+                                        }
+                                        "screen_get" => {
+                                            let w = val.get("w").and_then(|v| v.as_u64()).unwrap_or(480) as u32;
+                                            match capture_screen_jpeg(w.clamp(320, 640)) {
+                                                Ok((jpeg, sw, sh)) => serde_json::json!({
+                                                    "ok": true,
+                                                    "w": sw,
+                                                    "h": sh,
+                                                    "jpeg_b64": b64_encode(&jpeg),
+                                                }),
+                                                Err(e) => serde_json::json!({"ok": false, "error": e}),
+                                            }
+                                        }
+                                        "mouse" => {
+                                            let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("click");
+                                            let nx = val.get("nx").and_then(|v| v.as_f64()).unwrap_or(0.5);
+                                            let ny = val.get("ny").and_then(|v| v.as_f64()).unwrap_or(0.5);
+                                            match control_mouse(action, nx, ny) {
+                                                Ok(()) => serde_json::json!({"ok": true}),
+                                                Err(e) => serde_json::json!({"ok": false, "error": e}),
+                                            }
+                                        }
+                                        "wake" => {
+                                            let pw = val.get("password").and_then(|v| v.as_str());
+                                            let unlock = val.get("unlock").and_then(|v| v.as_bool()).unwrap_or(false);
+                                            match wake_and_unlock(pw, unlock) {
+                                                Ok(()) => serde_json::json!({"ok": true}),
+                                                Err(e) => serde_json::json!({"ok": false, "error": e}),
+                                            }
+                                        }
+                                        "file_start" => {
+                                            let key = val.get("idempotency_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                            let raw_name = val.get("filename").and_then(|v| v.as_str()).unwrap_or("file.bin");
+                                            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                                            let save_dir = PathBuf::from(home).join("Downloads").join("SmartScanner");
+                                            if let Err(e) = fs::create_dir_all(&save_dir) {
+                                                serde_json::json!({"ok": false, "error": format!("mkdir: {}", e)})
+                                            } else {
+                                                let safe_name = sanitize_filename(raw_name);
+                                                let dest_path = unique_upload_path(&save_dir, &safe_name);
+                                                match File::create(&dest_path) {
+                                                    Ok(f) => {
+                                                        let final_name = dest_path.file_name().and_then(|s| s.to_str()).unwrap_or(&safe_name).to_string();
+                                                        bt_uploads.insert(key, BtUpload {
+                                                            file: BufWriter::with_capacity(256 * 1024, f),
+                                                            path: dest_path,
+                                                            filename: final_name,
+                                                            bytes: 0,
+                                                        });
+                                                        serde_json::json!({"ok": true})
+                                                    }
+                                                    Err(e) => serde_json::json!({"ok": false, "error": format!("create: {}", e)}),
+                                                }
+                                            }
+                                        }
+                                        "file_chunk" => {
+                                            let key = val.get("idempotency_key").and_then(|v| v.as_str()).unwrap_or("");
+                                            let b64 = val.get("data_b64").and_then(|v| v.as_str()).unwrap_or("");
+                                            if let Some(up) = bt_uploads.get_mut(key) {
+                                                match b64_decode(b64) {
+                                                    Ok(bytes) => {
+                                                        if let Err(e) = up.file.write_all(&bytes) {
+                                                            serde_json::json!({"ok": false, "error": format!("write: {}", e)})
+                                                        } else {
+                                                            up.bytes += bytes.len() as u64;
+                                                            serde_json::json!({"ok": true})
+                                                        }
+                                                    }
+                                                    Err(e) => serde_json::json!({"ok": false, "error": e}),
+                                                }
+                                            } else {
+                                                serde_json::json!({"ok": false, "error": "unknown upload key"})
+                                            }
+                                        }
+                                        "file_end" => {
+                                            let key = val.get("idempotency_key").and_then(|v| v.as_str()).unwrap_or("");
+                                            if let Some(mut up) = bt_uploads.remove(key) {
+                                                let _ = up.file.flush();
+                                                println!(
+                                                    "[{}] FILE (bt) {} ({}) -> {}",
+                                                    timestamp(),
+                                                    up.filename,
+                                                    format_bytes(up.bytes),
+                                                    up.path.display()
+                                                );
+                                                if !state_clone.config.no_notify {
+                                                    send_notification(
+                                                        "File received via Bluetooth",
+                                                        &format!("{} ({}) saved to Downloads/SmartScanner", up.filename, format_bytes(up.bytes)),
+                                                    );
+                                                }
+                                                serde_json::json!({"ok": true, "filename": up.filename, "bytes": up.bytes})
+                                            } else {
+                                                serde_json::json!({"ok": false, "error": "unknown upload key"})
+                                            }
+                                        }
+                                        other => serde_json::json!({"ok": false, "error": format!("unknown cmd: {}", other)}),
+                                    };
+                                    let _ = writeln!(file, "{}", out_json);
+                                    let _ = file.flush();
+                                    continue;
+                                }
                             }
                             let mut req =
                                 serde_json::from_str::<ScanRequest>(trimmed).unwrap_or(ScanRequest {
@@ -1613,7 +1920,6 @@ mod bluetooth {
                             let _ = writeln!(file, "{}", line_out);
                             let _ = file.flush();
                         }
-                        Err(_) => break,
                     }
                 }
                 println!("[{}] BT   client disconnected", timestamp());
@@ -1722,6 +2028,7 @@ fn main() {
         }),
         inbox: Mutex::new(Vec::new()),
         next_inbox_id: Mutex::new(1),
+        bio_sessions: Mutex::new(HashMap::new()),
         config,
     });
 

@@ -58,6 +58,7 @@ import android.os.Vibrator;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.util.Base64;
 import android.util.Size;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -154,6 +155,8 @@ public class MainActivity extends Activity implements SensorEventListener {
     private volatile String bioNonce;
     private volatile String bioError;
     private volatile String bioTransportLabel;
+    private volatile String bioHttpHost;
+    private volatile int bioHttpPort = 8787;
     private volatile CountDownLatch bioChallengeLatch;
     private CancellationSignal bioCancelSignal;
 
@@ -592,19 +595,19 @@ public class MainActivity extends Activity implements SensorEventListener {
         }, 5, 5, TimeUnit.SECONDS);
 
         autoPairScheduler.scheduleWithFixedDelay(() -> {
-            if (wifiReachable && clipSyncEnabled && !isFinishing() && !isDestroyed()) {
+            if ((wifiReachable || transport.getBtClient().isConnected()) && clipSyncEnabled && !isFinishing() && !isDestroyed()) {
                 pollPcClipboard();
             }
         }, 1200, 1200, TimeUnit.MILLISECONDS);
 
         autoPairScheduler.scheduleWithFixedDelay(() -> {
-            if (wifiReachable && termMirrorOpen && currentTab == Tab.MORE && !isFinishing() && !isDestroyed()) {
+            if ((wifiReachable || transport.getBtClient().isConnected()) && termMirrorOpen && currentTab == Tab.MORE && !isFinishing() && !isDestroyed()) {
                 pollTerminalMirror();
             }
         }, 650, 650, TimeUnit.MILLISECONDS);
 
         autoPairScheduler.scheduleWithFixedDelay(() -> {
-            if (wifiReachable && livePcOpen && currentTab == Tab.MORE && !isFinishing() && !isDestroyed()) {
+            if ((wifiReachable || transport.getBtClient().isConnected()) && livePcOpen && currentTab == Tab.MORE && !isFinishing() && !isDestroyed()) {
                 pollPcScreen();
             }
         }, 450, 450, TimeUnit.MILLISECONDS);
@@ -832,10 +835,10 @@ public class MainActivity extends Activity implements SensorEventListener {
         runOnUiThread(() -> {
             String host = transport.getHost();
             boolean btOk = transport.getBtClient().isConnected();
-            if (btOk && host != null && !host.isEmpty()) {
+            if (btOk && wifiReachable && host != null && !host.isEmpty()) {
                 statusDot.setBackgroundResource(R.drawable.status_dot_green);
                 statusText.setText("Wi-Fi " + host + " • BT " + safeName(transport.getBtClient().getConnectedName()));
-            } else if (host != null && !host.isEmpty()) {
+            } else if (wifiReachable && host != null && !host.isEmpty()) {
                 statusDot.setBackgroundResource(R.drawable.status_dot_green);
                 statusText.setText("Wi-Fi → " + host + ":" + transport.getPort());
             } else if (btOk) {
@@ -843,7 +846,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 statusText.setText("BT → " + safeName(transport.getBtClient().getConnectedName()));
             } else {
                 statusDot.setBackgroundResource(R.drawable.status_dot_amber);
-                statusText.setText("No PC connected — tap Find PC or BT Pair");
+                statusText.setText("Searching LAN, Tailscale & BT...");
             }
         });
     }
@@ -981,10 +984,12 @@ public class MainActivity extends Activity implements SensorEventListener {
                 }
 
                 wifiReachable = false;
-                runOnUiThread(() -> {
-                    statusDot.setBackgroundResource(R.drawable.status_dot_amber);
-                    statusText.setText("Searching LAN & Tailscale...");
-                });
+                if (!transport.getBtClient().isConnected()) {
+                    String mac = prefs.getString(KEY_BT_MAC, BIO_PC_MAC);
+                    if (mac == null || mac.isEmpty()) mac = BIO_PC_MAC;
+                    transport.getBtClient().connect(mac);
+                }
+                refreshStatusBanner();
             } finally {
                 discovering.set(false);
             }
@@ -992,12 +997,13 @@ public class MainActivity extends Activity implements SensorEventListener {
     }
 
     private void autoReconnectBt() {
-        String mac = prefs.getString(KEY_BT_MAC, "");
-        if (mac.isEmpty()) {
-            return;
+        String mac = prefs.getString(KEY_BT_MAC, BIO_PC_MAC);
+        if (mac == null || mac.isEmpty()) {
+            mac = BIO_PC_MAC;
         }
+        final String targetMac = mac;
         netExecutor.execute(() -> {
-            if (transport.getBtClient().connect(mac)) {
+            if (transport.getBtClient().connect(targetMac)) {
                 refreshStatusBanner();
             }
         });
@@ -1718,10 +1724,51 @@ public class MainActivity extends Activity implements SensorEventListener {
         return -1L;
     }
 
+    private String sendFileOverBluetooth(Uri uri, String filename, String idemKey) {
+        try {
+            org.json.JSONObject start = new org.json.JSONObject();
+            start.put("cmd", "file_start");
+            start.put("filename", filename);
+            start.put("idempotency_key", idemKey);
+            String sResp = transport.getBtClient().sendJsonLine(start.toString());
+            if (sResp == null || !sResp.contains("\"ok\":true")) {
+                return sResp != null ? sResp : "bt file_start failed";
+            }
+
+            try (InputStream is = new BufferedInputStream(getContentResolver().openInputStream(uri))) {
+                byte[] buf = new byte[48 * 1024];
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    String b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP);
+                    org.json.JSONObject ch = new org.json.JSONObject();
+                    ch.put("cmd", "file_chunk");
+                    ch.put("idempotency_key", idemKey);
+                    ch.put("data_b64", b64);
+                    String cResp = transport.getBtClient().sendJsonLine(ch.toString());
+                    if (cResp == null || !cResp.contains("\"ok\":true")) {
+                        return cResp != null ? cResp : "bt chunk failed";
+                    }
+                }
+            }
+
+            org.json.JSONObject end = new org.json.JSONObject();
+            end.put("cmd", "file_end");
+            end.put("idempotency_key", idemKey);
+            String eResp = transport.getBtClient().sendJsonLine(end.toString());
+            if (eResp != null && eResp.contains("\"ok\":true")) {
+                return "OK";
+            }
+            return eResp != null ? eResp : "bt file_end failed";
+        } catch (Exception e) {
+            return "ERR:" + (e.getMessage() != null ? e.getMessage() : "bt upload error");
+        }
+    }
+
     private void throwQueuedFiles() {
+        final boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
         String host = transport.getHost();
-        if (host == null || host.isEmpty()) {
-            runOnUiThread(() -> Toast.makeText(this, "PC not connected on Wi-Fi yet", Toast.LENGTH_SHORT).show());
+        if (!useBt && (host == null || host.isEmpty())) {
+            runOnUiThread(() -> Toast.makeText(this, "PC not connected via Wi-Fi or Bluetooth yet", Toast.LENGTH_SHORT).show());
             return;
         }
         if (!throwingFiles.compareAndSet(false, true)) {
@@ -1764,6 +1811,19 @@ public class MainActivity extends Activity implements SensorEventListener {
                     final long size = queryFileSize(uri);
                     final String idemKey = UUID.randomUUID().toString();
                     futures.add(uploadPool.submit(() -> {
+                        if (useBt) {
+                            String btRes = sendFileOverBluetooth(uri, filename, idemKey);
+                            if ("OK".equals(btRes)) {
+                                sent.incrementAndGet();
+                            } else {
+                                failedUris.add(uri);
+                                synchronized (lastErr) {
+                                    lastErr.setLength(0);
+                                    lastErr.append(btRes);
+                                }
+                            }
+                            return;
+                        }
                         boolean uploaded = false;
                         // Fast path: zero-copy Rust NDK FD streaming (512 KB TCP_NODELAY)
                         try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
@@ -1934,11 +1994,29 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     private void pollPcScreen() {
         String host = transport.getHost();
-        if (host == null || host.isEmpty()) return;
+        boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
+        if (!useBt && (host == null || host.isEmpty())) return;
         int port = transport.getPort();
         screenExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
+                if (useBt) {
+                    org.json.JSONObject req = new org.json.JSONObject();
+                    req.put("cmd", "screen_get");
+                    req.put("w", 480);
+                    String resp = transport.getBtClient().sendJsonLine(req.toString());
+                    if (resp == null || resp.startsWith("ERR:")) return;
+                    org.json.JSONObject obj = new org.json.JSONObject(resp);
+                    String b64 = obj.optString("jpeg_b64", "");
+                    if (!b64.isEmpty()) {
+                        byte[] raw = Base64.decode(b64, Base64.DEFAULT);
+                        Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                        if (bmp != null) {
+                            runOnUiThread(() -> pcScreenView.setImageBitmap(bmp));
+                        }
+                    }
+                    return;
+                }
                 URL url = new URL("http://" + host + ":" + port + "/screen?w=840");
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
@@ -1960,29 +2038,35 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     private void sendPcMouse(String action, float nx, float ny) {
         String host = transport.getHost();
-        if (host == null || host.isEmpty()) return;
+        boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
+        if (!useBt && (host == null || host.isEmpty())) return;
         int port = transport.getPort();
         clipExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL("http://" + host + ":" + port + "/mouse");
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setConnectTimeout(1500);
-                conn.setReadTimeout(2000);
-                conn.setRequestProperty("Content-Type", "application/json");
                 org.json.JSONObject body = new org.json.JSONObject();
                 body.put("action", action);
                 body.put("nx", nx);
                 body.put("ny", ny);
-                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                conn.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(bytes);
-                    os.flush();
+                if (useBt) {
+                    body.put("cmd", "mouse");
+                    transport.getBtClient().sendJsonLine(body.toString());
+                } else {
+                    URL url = new URL("http://" + host + ":" + port + "/mouse");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout(1500);
+                    conn.setReadTimeout(2000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                    conn.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(bytes);
+                        os.flush();
+                    }
+                    conn.getResponseCode();
                 }
-                conn.getResponseCode();
             } catch (Exception ignored) {
             } finally {
                 if (conn != null) conn.disconnect();
@@ -1993,31 +2077,37 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     private void sendPcWake(String password) {
         String host = transport.getHost();
-        if (host == null || host.isEmpty()) return;
+        boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
+        if (!useBt && (host == null || host.isEmpty())) return;
         int port = transport.getPort();
         vibrateShort();
         clipExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL("http://" + host + ":" + port + "/wake");
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setConnectTimeout(1500);
-                conn.setReadTimeout(3000);
-                conn.setRequestProperty("Content-Type", "application/json");
                 org.json.JSONObject body = new org.json.JSONObject();
                 if (password != null && !password.isEmpty()) {
                     body.put("password", password);
                 }
                 body.put("unlock", true);
-                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                conn.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(bytes);
-                    os.flush();
+                if (useBt) {
+                    body.put("cmd", "wake");
+                    transport.getBtClient().sendJsonLine(body.toString());
+                } else {
+                    URL url = new URL("http://" + host + ":" + port + "/wake");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout(1500);
+                    conn.setReadTimeout(3000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                    conn.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(bytes);
+                        os.flush();
+                    }
+                    conn.getResponseCode();
                 }
-                conn.getResponseCode();
             } catch (Exception ignored) {
             } finally {
                 if (conn != null) conn.disconnect();
@@ -2050,24 +2140,35 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     private void pollTerminalMirror() {
         String host = transport.getHost();
-        if (host == null || host.isEmpty()) return;
+        boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
+        if (!useBt && (host == null || host.isEmpty())) return;
         int port = transport.getPort();
         String src = termSource;
         clipExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL("http://" + host + ":" + port + "/terminal?source=" + src);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(1500);
-                conn.setReadTimeout(2000);
-                if (conn.getResponseCode() != 200) return;
-                StringBuilder sb = new StringBuilder();
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
+                String jsonResp;
+                if (useBt) {
+                    org.json.JSONObject req = new org.json.JSONObject();
+                    req.put("cmd", "term_get");
+                    req.put("source", src);
+                    jsonResp = transport.getBtClient().sendJsonLine(req.toString());
+                    if (jsonResp == null || jsonResp.startsWith("ERR:")) return;
+                } else {
+                    URL url = new URL("http://" + host + ":" + port + "/terminal?source=" + src);
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(1500);
+                    conn.setReadTimeout(2000);
+                    if (conn.getResponseCode() != 200) return;
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                    }
+                    jsonResp = sb.toString();
                 }
-                org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                org.json.JSONObject obj = new org.json.JSONObject(jsonResp);
                 String session = obj.optString("session", src);
                 String output = obj.optString("output", "");
                 if (!output.equals(lastTermOutput)) {
@@ -2101,29 +2202,35 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     private void sendTerminalKey(String key, String text) {
         String host = transport.getHost();
-        if (host == null || host.isEmpty()) return;
+        boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
+        if (!useBt && (host == null || host.isEmpty())) return;
         int port = transport.getPort();
         vibrateShort();
         clipExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL("http://" + host + ":" + port + "/terminal/key");
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setConnectTimeout(1500);
-                conn.setReadTimeout(2000);
-                conn.setRequestProperty("Content-Type", "application/json");
                 org.json.JSONObject body = new org.json.JSONObject();
                 if (key != null) body.put("key", key);
                 if (text != null) body.put("text", text);
-                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                conn.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(bytes);
-                    os.flush();
+                if (useBt) {
+                    body.put("cmd", "term_key");
+                    transport.getBtClient().sendJsonLine(body.toString());
+                } else {
+                    URL url = new URL("http://" + host + ":" + port + "/terminal/key");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout(1500);
+                    conn.setReadTimeout(2000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                    conn.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(bytes);
+                        os.flush();
+                    }
+                    conn.getResponseCode();
                 }
-                conn.getResponseCode();
             } catch (Exception ignored) {
             } finally {
                 if (conn != null) conn.disconnect();
@@ -2157,28 +2264,34 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     private void sendTypePayload(String text, String key) {
         String host = transport.getHost();
-        if (host == null || host.isEmpty()) return;
+        boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
+        if (!useBt && (host == null || host.isEmpty())) return;
         int port = transport.getPort();
         clipExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL("http://" + host + ":" + port + "/type");
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setConnectTimeout(1500);
-                conn.setReadTimeout(2000);
-                conn.setRequestProperty("Content-Type", "application/json");
                 org.json.JSONObject body = new org.json.JSONObject();
                 if (text != null) body.put("text", text);
                 if (key != null) body.put("key", key);
-                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                conn.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(bytes);
-                    os.flush();
+                if (useBt) {
+                    body.put("cmd", "type");
+                    transport.getBtClient().sendJsonLine(body.toString());
+                } else {
+                    URL url = new URL("http://" + host + ":" + port + "/type");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout(1500);
+                    conn.setReadTimeout(2000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                    conn.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(bytes);
+                        os.flush();
+                    }
+                    conn.getResponseCode();
                 }
-                conn.getResponseCode();
             } catch (Exception ignored) {
             } finally {
                 if (conn != null) conn.disconnect();
@@ -2194,7 +2307,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     }
 
     private final ClipboardManager.OnPrimaryClipChangedListener phoneClipListener = () -> {
-        if (!clipSyncEnabled || !wifiReachable || clipboardManager == null) return;
+        if (!clipSyncEnabled || (!wifiReachable && !transport.getBtClient().isConnected()) || clipboardManager == null) return;
         try {
             ClipData clip = clipboardManager.getPrimaryClip();
             if (clip == null || clip.getItemCount() == 0) return;
@@ -2210,23 +2323,34 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     private void pollPcClipboard() {
         String host = transport.getHost();
-        if (host == null || host.isEmpty()) return;
+        boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
+        if (!useBt && (host == null || host.isEmpty())) return;
         int port = transport.getPort();
         clipExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL("http://" + host + ":" + port + "/clipboard?since=" + lastClipSeq);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(1500);
-                conn.setReadTimeout(2000);
-                if (conn.getResponseCode() != 200) return;
-                StringBuilder sb = new StringBuilder();
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
+                String jsonResp;
+                if (useBt) {
+                    org.json.JSONObject req = new org.json.JSONObject();
+                    req.put("cmd", "clip_get");
+                    req.put("since", lastClipSeq);
+                    jsonResp = transport.getBtClient().sendJsonLine(req.toString());
+                    if (jsonResp == null || jsonResp.startsWith("ERR:")) return;
+                } else {
+                    URL url = new URL("http://" + host + ":" + port + "/clipboard?since=" + lastClipSeq);
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(1500);
+                    conn.setReadTimeout(2000);
+                    if (conn.getResponseCode() != 200) return;
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                    }
+                    jsonResp = sb.toString();
                 }
-                org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                org.json.JSONObject obj = new org.json.JSONObject(jsonResp);
                 long seq = obj.optLong("seq", lastClipSeq);
                 boolean changed = obj.optBoolean("changed", false);
                 String origin = obj.optString("origin", "pc");
@@ -2256,34 +2380,45 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     private void pushClipboardToPc(String text) {
         String host = transport.getHost();
-        if (host == null || host.isEmpty()) return;
+        boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
+        if (!useBt && (host == null || host.isEmpty())) return;
         int port = transport.getPort();
         clipExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL("http://" + host + ":" + port + "/clipboard");
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setConnectTimeout(1500);
-                conn.setReadTimeout(2000);
-                conn.setRequestProperty("Content-Type", "application/json");
                 org.json.JSONObject body = new org.json.JSONObject();
                 body.put("text", text);
                 body.put("source", "phone");
-                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                conn.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(bytes);
-                    os.flush();
-                }
-                if (conn.getResponseCode() == 200) {
-                    StringBuilder sb = new StringBuilder();
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                        String line;
-                        while ((line = br.readLine()) != null) sb.append(line);
+                String jsonResp = null;
+                if (useBt) {
+                    body.put("cmd", "clip_set");
+                    jsonResp = transport.getBtClient().sendJsonLine(body.toString());
+                    if (jsonResp == null || jsonResp.startsWith("ERR:")) jsonResp = null;
+                } else {
+                    URL url = new URL("http://" + host + ":" + port + "/clipboard");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout(1500);
+                    conn.setReadTimeout(2000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                    conn.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(bytes);
+                        os.flush();
                     }
-                    org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                    if (conn.getResponseCode() == 200) {
+                        StringBuilder sb = new StringBuilder();
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                            String line;
+                            while ((line = br.readLine()) != null) sb.append(line);
+                        }
+                        jsonResp = sb.toString();
+                    }
+                }
+                if (jsonResp != null) {
+                    org.json.JSONObject obj = new org.json.JSONObject(jsonResp);
                     long seq = obj.optLong("seq", lastClipSeq);
                     if (seq > lastClipSeq) lastClipSeq = seq;
                     runOnUiThread(() -> {
@@ -2322,6 +2457,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         bioNonce = null;
         bioError = null;
         bioTransportLabel = null;
+        bioHttpHost = null;
         bioChallengeLatch = new CountDownLatch(1);
         setBioStatus("Connecting & waiting for fingerprint...", getColor(R.color.accent_blue));
         new Thread(this::connectBioAndReadChallenge).start();
@@ -2409,6 +2545,42 @@ public class MainActivity extends Activity implements SensorEventListener {
         return false;
     }
 
+    private boolean tryBioHttp(String host, int port, String label) {
+        if (host == null || host.isEmpty()) return false;
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("http://" + host + ":" + port + "/bio/challenge");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(1200);
+            conn.setReadTimeout(2500);
+            if (conn.getResponseCode() != 200) return false;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+            if (obj.optBoolean("ok", false)) {
+                String nonce = obj.optString("nonce", "");
+                if (!nonce.isEmpty()) {
+                    bioNonce = nonce;
+                    bioHttpHost = host;
+                    bioHttpPort = port;
+                    bioTransportLabel = label;
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            if (!"127.0.0.1".equals(host)) {
+                bioError = label + " failed";
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return false;
+    }
+
     private void connectBioAndReadChallenge() {
         try {
             Set<String> hosts = new LinkedHashSet<>();
@@ -2420,23 +2592,39 @@ public class MainActivity extends Activity implements SensorEventListener {
             if (!savedLan.isEmpty()) hosts.add(savedLan);
             String ts = extractHostOnly(tailscaleHost);
             if (!ts.isEmpty()) hosts.add(ts);
-            hosts.add("127.0.0.1");
 
+            // 1. Try direct Bio-Unlock TCP port 29422 on LAN / Tailscale
             for (String h : hosts) {
-                int timeout = "127.0.0.1".equals(h) ? 200 : 600;
-                String lbl = h.startsWith("100.") ? "Tailscale" : ("127.0.0.1".equals(h) ? "USB" : "Wi-Fi (" + h + ")");
-                if (tryBioTcp(h, timeout, lbl)) {
+                String lbl = h.startsWith("100.") ? "Tailscale" : "Wi-Fi (" + h + ")";
+                if (tryBioTcp(h, 550, lbl)) {
                     setBioStatus("Connected via " + bioTransportLabel + " — scan finger!", getColor(R.color.status_ok));
                     return;
                 }
             }
 
+            // 2. Fallback: proxy through Smart Agent daemon HTTP port 8787 (works even when ufw blocks 29422)
+            for (String h : hosts) {
+                String lbl = h.startsWith("100.") ? "Tailscale" : "Wi-Fi (" + h + ")";
+                if (tryBioHttp(h, transport.getPort(), lbl)) {
+                    setBioStatus("Connected via " + bioTransportLabel + " — scan finger!", getColor(R.color.status_ok));
+                    return;
+                }
+            }
+
+            // 3. UDP discovery on LAN
             String discovered = discoverBioLanIp();
             if (discovered != null && tryBioTcp(discovered, 600, "Wi-Fi (" + discovered + ")")) {
                 setBioStatus("Connected via " + bioTransportLabel + " — scan finger!", getColor(R.color.status_ok));
                 return;
             }
 
+            // 4. USB adb reverse (127.0.0.1)
+            if (tryBioTcp("127.0.0.1", 200, "USB")) {
+                setBioStatus("Connected via USB — scan finger!", getColor(R.color.status_ok));
+                return;
+            }
+
+            // 5. Bluetooth RFCOMM channel 22
             if (tryBioBluetooth()) {
                 setBioStatus("Connected via Bluetooth — scan finger!", getColor(R.color.status_ok));
                 return;
@@ -2496,11 +2684,47 @@ public class MainActivity extends Activity implements SensorEventListener {
         new Thread(() -> {
             try {
                 bioChallengeLatch.await(4, TimeUnit.SECONDS);
-                if (bioOut == null || bioIn == null || bioNonce == null) {
+                if (bioNonce == null) {
                     setBioStatus(bioError != null ? bioError : "Not connected to PC", getColor(R.color.status_err));
                     return;
                 }
                 String sig = hmacSha256(hexToBytes(BIO_SECRET_HEX), bioNonce);
+
+                if (bioHttpHost != null) {
+                    HttpURLConnection conn = null;
+                    try {
+                        URL url = new URL("http://" + bioHttpHost + ":" + bioHttpPort + "/bio/auth");
+                        conn = (HttpURLConnection) url.openConnection();
+                        conn.setRequestMethod("POST");
+                        conn.setDoOutput(true);
+                        conn.setConnectTimeout(2000);
+                        conn.setReadTimeout(4000);
+                        conn.setRequestProperty("Content-Type", "application/json");
+                        org.json.JSONObject body = new org.json.JSONObject();
+                        body.put("nonce", bioNonce);
+                        body.put("auth", sig);
+                        byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                        conn.setFixedLengthStreamingMode(bytes.length);
+                        try (OutputStream os = conn.getOutputStream()) {
+                            os.write(bytes);
+                            os.flush();
+                        }
+                        if (conn.getResponseCode() == 200) {
+                            vibrateShort();
+                            setBioStatus("PC UNLOCKED! (" + bioTransportLabel + ")", getColor(R.color.status_ok));
+                        } else {
+                            setBioStatus("PC rejected auth", getColor(R.color.status_err));
+                        }
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                    }
+                    return;
+                }
+
+                if (bioOut == null || bioIn == null) {
+                    setBioStatus(bioError != null ? bioError : "Not connected to PC", getColor(R.color.status_err));
+                    return;
+                }
                 bioOut.write(("AUTH:" + sig + "\n").getBytes(StandardCharsets.US_ASCII));
                 bioOut.flush();
 
