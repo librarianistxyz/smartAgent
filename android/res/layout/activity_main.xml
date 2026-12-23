@@ -38,6 +38,64 @@
                 android:letterSpacing="0.06" />
         </LinearLayout>
 
+        <!-- 1.5 UNLOCK PC VIEW (Bio-Unlock Fingerprint) -->
+        <LinearLayout
+            android:id="@+id/view_unlock"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:gravity="center"
+            android:padding="28dp"
+            android:visibility="gone">
+
+            <FrameLayout
+                android:id="@+id/btn_bio_unlock_circle"
+                android:layout_width="112dp"
+                android:layout_height="112dp"
+                android:background="@drawable/icon_circle_blue"
+                android:layout_marginBottom="20dp"
+                android:clickable="true"
+                android:focusable="true">
+
+                <ImageView
+                    android:layout_width="52dp"
+                    android:layout_height="52dp"
+                    android:layout_gravity="center"
+                    android:src="@drawable/ic_unlock"
+                    android:tint="@color/accent_blue" />
+            </FrameLayout>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="PC Bio-Unlock"
+                android:textColor="@color/text_primary"
+                android:textSize="22sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/bio_unlock_status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center"
+                android:text="Tap icon or touch fingerprint sensor to unlock PC"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btn_bio_unlock"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:layout_marginTop="24dp"
+                android:text="Scan Fingerprint &amp; Unlock"
+                android:textAllCaps="false"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:textColor="#FFFFFF"
+                android:background="@drawable/btn_primary" />
+        </LinearLayout>
+
         <!-- 2. CAMERA SCAN VIEW -->
         <FrameLayout
             android:id="@+id/view_scan"
@@ -1016,8 +1074,36 @@
                 android:layout_marginTop="3dp"
                 android:text="Index"
                 android:textColor="@color/accent_blue"
-                android:textSize="11sp"
+                android:textSize="10sp"
                 android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Tab: Unlock (Between Index & Scan) -->
+        <LinearLayout
+            android:id="@+id/nav_unlock"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:gravity="center"
+            android:clickable="true"
+            android:focusable="true">
+
+            <ImageView
+                android:id="@+id/nav_unlock_icon"
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:src="@drawable/ic_unlock"
+                android:tint="@color/text_secondary" />
+
+            <TextView
+                android:id="@+id/nav_unlock_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:text="Unlock"
+                android:textColor="@color/text_secondary"
+                android:textSize="10sp" />
         </LinearLayout>
 
         <!-- Tab: Scan -->

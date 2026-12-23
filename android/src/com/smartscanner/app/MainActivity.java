@@ -6,7 +6,9 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothSocket;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
@@ -26,6 +28,8 @@ import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaMetadataRetriever;
+import android.hardware.biometrics.BiometricPrompt;
+import android.hardware.fingerprint.FingerprintManager;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -45,6 +49,7 @@ import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.ParcelFileDescriptor;
@@ -81,18 +86,26 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
+import java.net.Socket;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -100,6 +113,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 public class MainActivity extends Activity implements SensorEventListener {
     private static final int REQ_PERMISSIONS = 42;
@@ -110,21 +126,36 @@ public class MainActivity extends Activity implements SensorEventListener {
     private static final String DEFAULT_TAILSCALE_HOST = "100.81.150.86:8787";
     private static final String KEY_BT_MAC = "bt_mac";
     private static final String KEY_CLIP_SYNC = "clip_sync_enabled";
+    private static final int BIO_TCP_PORT = 29422;
+    private static final int BIO_UDP_PORT = 29423;
+    private static final int BIO_RFCOMM_CH = 22;
+    private static final String BIO_PC_MAC = "A4:D1:8C:62:0B:25";
+    private static final String BIO_SECRET_HEX = "afec2608476dde798028c9dab7b9064e8c5e1987517623073969f6b1f05ec0c6";
     private static final long SCAN_COOLDOWN_MS = 2200L;
     private static final float SHAKE_THRESHOLD = 13.5f;
     private static final long SHAKE_DEBOUNCE_MS = 1600L;
 
     private enum Tab {
-        HOME, SCAN, SEND, MORE
+        HOME, UNLOCK, SCAN, SEND, MORE
     }
 
     private Tab currentTab = Tab.HOME;
     private View viewHome;
+    private View viewUnlock;
     private View viewScan;
     private View viewSend;
     private View viewMore;
-    private ImageView navHomeIcon, navScanIcon, navSendIcon, navMoreIcon;
-    private TextView navHomeLabel, navScanLabel, navSendLabel, navMoreLabel;
+    private ImageView navHomeIcon, navUnlockIcon, navScanIcon, navSendIcon, navMoreIcon;
+    private TextView navHomeLabel, navUnlockLabel, navScanLabel, navSendLabel, navMoreLabel;
+    private TextView bioUnlockStatus;
+    private volatile InputStream bioIn;
+    private volatile OutputStream bioOut;
+    private volatile Runnable bioCloser;
+    private volatile String bioNonce;
+    private volatile String bioError;
+    private volatile String bioTransportLabel;
+    private volatile CountDownLatch bioChallengeLatch;
+    private CancellationSignal bioCancelSignal;
 
     private TextureView previewView;
     private ScannerOverlayView overlayView;
@@ -236,17 +267,23 @@ public class MainActivity extends Activity implements SensorEventListener {
         prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
 
         viewHome = findViewById(R.id.view_home);
+        viewUnlock = findViewById(R.id.view_unlock);
         viewScan = findViewById(R.id.view_scan);
         viewSend = findViewById(R.id.view_send);
         viewMore = findViewById(R.id.view_more);
         navHomeIcon = findViewById(R.id.nav_home_icon);
+        navUnlockIcon = findViewById(R.id.nav_unlock_icon);
         navScanIcon = findViewById(R.id.nav_scan_icon);
         navSendIcon = findViewById(R.id.nav_send_icon);
         navMoreIcon = findViewById(R.id.nav_more_icon);
         navHomeLabel = findViewById(R.id.nav_home_label);
+        navUnlockLabel = findViewById(R.id.nav_unlock_label);
         navScanLabel = findViewById(R.id.nav_scan_label);
         navSendLabel = findViewById(R.id.nav_send_label);
         navMoreLabel = findViewById(R.id.nav_more_label);
+        bioUnlockStatus = findViewById(R.id.bio_unlock_status);
+        View btnBioCircle = findViewById(R.id.btn_bio_unlock_circle);
+        Button btnBioUnlock = findViewById(R.id.btn_bio_unlock);
 
         previewView = findViewById(R.id.camera_preview);
         overlayView = findViewById(R.id.scanner_overlay);
@@ -268,6 +305,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         uploadPreviewList = findViewById(R.id.upload_preview_list);
         View statusPill = findViewById(R.id.status_pill);
         View navHome = findViewById(R.id.nav_home);
+        View navUnlock = findViewById(R.id.nav_unlock);
         View navScan = findViewById(R.id.nav_scan);
         View navSend = findViewById(R.id.nav_send);
         View navMore = findViewById(R.id.nav_more);
@@ -359,9 +397,12 @@ public class MainActivity extends Activity implements SensorEventListener {
         btnTorch.setOnClickListener(v -> toggleTorch());
         statusPill.setOnClickListener(v -> selectTab(Tab.MORE));
         navHome.setOnClickListener(v -> selectTab(Tab.HOME));
+        navUnlock.setOnClickListener(v -> selectTab(Tab.UNLOCK));
         navScan.setOnClickListener(v -> selectTab(Tab.SCAN));
         navSend.setOnClickListener(v -> selectTab(Tab.SEND));
         navMore.setOnClickListener(v -> selectTab(Tab.MORE));
+        btnBioCircle.setOnClickListener(v -> startBioUnlockFlow());
+        btnBioUnlock.setOnClickListener(v -> startBioUnlockFlow());
         btnDiscover.setOnClickListener(v -> {
             wifiReachable = false;
             discoverPcAsync();
@@ -1007,6 +1048,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     private void selectTab(Tab tab) {
         currentTab = tab;
         viewHome.setVisibility(tab == Tab.HOME ? View.VISIBLE : View.GONE);
+        viewUnlock.setVisibility(tab == Tab.UNLOCK ? View.VISIBLE : View.GONE);
         viewScan.setVisibility(tab == Tab.SCAN ? View.VISIBLE : View.GONE);
         viewSend.setVisibility(tab == Tab.SEND ? View.VISIBLE : View.GONE);
         viewMore.setVisibility(tab == Tab.MORE ? View.VISIBLE : View.GONE);
@@ -1015,9 +1057,19 @@ public class MainActivity extends Activity implements SensorEventListener {
         int active = getColor(R.color.accent_blue);
         int inactive = getColor(R.color.text_secondary);
         updateNavItem(navHomeIcon, navHomeLabel, tab == Tab.HOME, active, inactive);
+        updateNavItem(navUnlockIcon, navUnlockLabel, tab == Tab.UNLOCK, active, inactive);
         updateNavItem(navScanIcon, navScanLabel, tab == Tab.SCAN, active, inactive);
         updateNavItem(navSendIcon, navSendLabel, tab == Tab.SEND, active, inactive);
         updateNavItem(navMoreIcon, navMoreLabel, tab == Tab.MORE, active, inactive);
+
+        if (tab == Tab.UNLOCK) {
+            startBioUnlockFlow();
+        } else {
+            if (bioCancelSignal != null) {
+                bioCancelSignal.cancel();
+            }
+            closeBioActive();
+        }
 
         if (tab == Tab.SCAN) {
             if (previewView.isAvailable() && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -2245,6 +2297,246 @@ public class MainActivity extends Activity implements SensorEventListener {
                 if (conn != null) conn.disconnect();
             }
         });
+    }
+
+    private void setBioStatus(String msg, int color) {
+        runOnUiThread(() -> {
+            if (bioUnlockStatus != null) {
+                bioUnlockStatus.setText(msg);
+                bioUnlockStatus.setTextColor(color);
+            }
+        });
+    }
+
+    private void closeBioActive() {
+        if (bioCloser != null) {
+            try { bioCloser.run(); } catch (Exception ignored) {}
+        }
+        bioCloser = null;
+        bioIn = null;
+        bioOut = null;
+    }
+
+    private void startBioUnlockFlow() {
+        closeBioActive();
+        bioNonce = null;
+        bioError = null;
+        bioTransportLabel = null;
+        bioChallengeLatch = new CountDownLatch(1);
+        setBioStatus("Connecting & waiting for fingerprint...", getColor(R.color.accent_blue));
+        new Thread(this::connectBioAndReadChallenge).start();
+        promptBioFingerprint();
+    }
+
+    private boolean tryBioTcp(String host, int timeoutMs, String label) {
+        if (host == null || host.isEmpty()) return false;
+        Socket s = null;
+        try {
+            s = new Socket();
+            s.connect(new InetSocketAddress(host, BIO_TCP_PORT), timeoutMs);
+            s.setSoTimeout(5000);
+            InputStream in = s.getInputStream();
+            OutputStream out = s.getOutputStream();
+            BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.US_ASCII));
+            String line = reader.readLine();
+            if (line != null && line.startsWith("CHALLENGE:")) {
+                bioNonce = line.substring("CHALLENGE:".length()).trim();
+                bioIn = in;
+                bioOut = out;
+                Socket finalSock = s;
+                bioCloser = () -> { try { finalSock.close(); } catch (Exception ignored) {} };
+                bioTransportLabel = label;
+                return true;
+            }
+            s.close();
+        } catch (Exception e) {
+            bioError = label + " failed";
+            if (s != null) { try { s.close(); } catch (Exception ignored) {} }
+        }
+        return false;
+    }
+
+    private String discoverBioLanIp() {
+        try (DatagramSocket ds = new DatagramSocket()) {
+            ds.setBroadcast(true);
+            ds.setSoTimeout(500);
+            byte[] req = "PCGDM_DISCOVER".getBytes(StandardCharsets.US_ASCII);
+            ds.send(new DatagramPacket(req, req.length, InetAddress.getByName("255.255.255.255"), BIO_UDP_PORT));
+            byte[] buf = new byte[128];
+            DatagramPacket resp = new DatagramPacket(buf, buf.length);
+            ds.receive(resp);
+            String msg = new String(resp.getData(), 0, resp.getLength(), StandardCharsets.US_ASCII).trim();
+            if (msg.startsWith("PCGDM_HERE:")) {
+                return resp.getAddress().getHostAddress();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    @SuppressLint("MissingPermission")
+    private boolean tryBioBluetooth() {
+        try {
+            if (Build.VERSION.SDK_INT >= 31 &&
+                    checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null || !adapter.isEnabled()) return false;
+            String mac = prefs.getString(KEY_BT_MAC, BIO_PC_MAC);
+            if (mac == null || mac.isEmpty()) mac = BIO_PC_MAC;
+            BluetoothDevice dev = adapter.getRemoteDevice(mac);
+            Method m = dev.getClass().getMethod("createRfcommSocket", int.class);
+            BluetoothSocket sock = (BluetoothSocket) m.invoke(dev, BIO_RFCOMM_CH);
+            sock.connect();
+
+            InputStream in = sock.getInputStream();
+            OutputStream out = sock.getOutputStream();
+            BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.US_ASCII));
+            String line = reader.readLine();
+            if (line != null && line.startsWith("CHALLENGE:")) {
+                bioNonce = line.substring("CHALLENGE:".length()).trim();
+                bioIn = in;
+                bioOut = out;
+                bioCloser = () -> { try { sock.close(); } catch (Exception ignored) {} };
+                bioTransportLabel = "Bluetooth";
+                return true;
+            }
+            sock.close();
+        } catch (Exception e) {
+            bioError = "BT failed";
+        }
+        return false;
+    }
+
+    private void connectBioAndReadChallenge() {
+        try {
+            Set<String> hosts = new LinkedHashSet<>();
+            String currentHost = transport.getHost();
+            if (currentHost != null && !currentHost.isEmpty()) {
+                hosts.add(currentHost);
+            }
+            String savedLan = extractHostOnly(prefs.getString(KEY_HOST, ""));
+            if (!savedLan.isEmpty()) hosts.add(savedLan);
+            String ts = extractHostOnly(tailscaleHost);
+            if (!ts.isEmpty()) hosts.add(ts);
+            hosts.add("127.0.0.1");
+
+            for (String h : hosts) {
+                int timeout = "127.0.0.1".equals(h) ? 200 : 600;
+                String lbl = h.startsWith("100.") ? "Tailscale" : ("127.0.0.1".equals(h) ? "USB" : "Wi-Fi (" + h + ")");
+                if (tryBioTcp(h, timeout, lbl)) {
+                    setBioStatus("Connected via " + bioTransportLabel + " — scan finger!", getColor(R.color.status_ok));
+                    return;
+                }
+            }
+
+            String discovered = discoverBioLanIp();
+            if (discovered != null && tryBioTcp(discovered, 600, "Wi-Fi (" + discovered + ")")) {
+                setBioStatus("Connected via " + bioTransportLabel + " — scan finger!", getColor(R.color.status_ok));
+                return;
+            }
+
+            if (tryBioBluetooth()) {
+                setBioStatus("Connected via Bluetooth — scan finger!", getColor(R.color.status_ok));
+                return;
+            }
+
+            setBioStatus(bioError != null ? bioError : "PC Bio-Unlock not reachable", getColor(R.color.status_err));
+        } finally {
+            bioChallengeLatch.countDown();
+        }
+    }
+
+    private void promptBioFingerprint() {
+        if (bioCancelSignal != null) bioCancelSignal.cancel();
+        bioCancelSignal = new CancellationSignal();
+
+        if (Build.VERSION.SDK_INT >= 28) {
+            BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+                    .setTitle("Unlock Librarianist PC")
+                    .setSubtitle("Touch fingerprint sensor")
+                    .setNegativeButton("Cancel", getMainExecutor(), (d, w) -> setBioStatus("Cancelled", getColor(R.color.text_secondary)))
+                    .build();
+            prompt.authenticate(bioCancelSignal, getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                @Override
+                public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                    onBioFingerprintVerified();
+                }
+
+                @Override
+                public void onAuthenticationError(int errorCode, CharSequence errString) {
+                    setBioStatus("Auth: " + errString, getColor(R.color.text_secondary));
+                }
+            });
+        } else {
+            @SuppressWarnings("deprecation")
+            FingerprintManager fm = (FingerprintManager) getSystemService(FINGERPRINT_SERVICE);
+            if (fm == null || !fm.isHardwareDetected() || !fm.hasEnrolledFingerprints()) {
+                setBioStatus("No fingerprint enrolled", getColor(R.color.status_err));
+                return;
+            }
+            fm.authenticate(null, bioCancelSignal, 0, new FingerprintManager.AuthenticationCallback() {
+                @Override
+                public void onAuthenticationSucceeded(FingerprintManager.AuthenticationResult result) {
+                    onBioFingerprintVerified();
+                }
+
+                @Override
+                public void onAuthenticationError(int errMsgId, CharSequence errString) {
+                    setBioStatus("Auth: " + errString, getColor(R.color.text_secondary));
+                }
+            }, null);
+        }
+    }
+
+    private void onBioFingerprintVerified() {
+        setBioStatus("Fingerprint matched! Unlocking PC...", getColor(R.color.status_warn));
+        vibrateShort();
+        new Thread(() -> {
+            try {
+                bioChallengeLatch.await(4, TimeUnit.SECONDS);
+                if (bioOut == null || bioIn == null || bioNonce == null) {
+                    setBioStatus(bioError != null ? bioError : "Not connected to PC", getColor(R.color.status_err));
+                    return;
+                }
+                String sig = hmacSha256(hexToBytes(BIO_SECRET_HEX), bioNonce);
+                bioOut.write(("AUTH:" + sig + "\n").getBytes(StandardCharsets.US_ASCII));
+                bioOut.flush();
+
+                BufferedReader reader = new BufferedReader(new InputStreamReader(bioIn, StandardCharsets.US_ASCII));
+                String reply = reader.readLine();
+                if ("OK".equals(reply)) {
+                    vibrateShort();
+                    setBioStatus("PC UNLOCKED! (" + bioTransportLabel + ")", getColor(R.color.status_ok));
+                } else {
+                    setBioStatus("PC rejected auth: " + reply, getColor(R.color.status_err));
+                }
+            } catch (Exception e) {
+                setBioStatus("Unlock error: " + e.getMessage(), getColor(R.color.status_err));
+            } finally {
+                closeBioActive();
+            }
+        }).start();
+    }
+
+    private static String hmacSha256(byte[] key, String msg) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        byte[] raw = mac.doFinal(msg.getBytes(StandardCharsets.US_ASCII));
+        StringBuilder sb = new StringBuilder(raw.length * 2);
+        for (byte b : raw) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
+    }
+
+    private static byte[] hexToBytes(String s) {
+        byte[] out = new byte[s.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
     }
 
     @Override
