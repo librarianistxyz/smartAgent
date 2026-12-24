@@ -1,46 +1,72 @@
-#                       
+# Smart Agent
 
-**Smart Agent** (`com.smartscanner.app`) turns your Android phone into a wireless QR/barcode scanner and instant file-thrower for your Linux PC.
+**Smart Agent** (`com.smartscanner.app`) is a local-first Android ↔ Linux PC bridge built with a Rust PC daemon, a Rust NDK Android core, and a native Android SDK client.
 
-- **QR Codes → Auto-Open Browser:** Any scanned URL (`http://`, `https://`, `www.`, or multi-line `MEBKM:` QR payloads) automatically launches in your PC's default browser (`xdg-open`, Chromium, Chrome, or Firefox)—even if the browser was closed.
-- **Barcodes & Text → PC Clipboard:** 1D/2D barcodes (`EAN_13`, `EAN_8`, `UPC_A`, `UPC_E`, `CODE_128`, `CODE_39`, `CODE_93`, `ITF`, `CODABAR`, `DATA_MATRIX`, `PDF_417`, `AZTEC`) copy directly to your PC clipboard (`wl-copy` / `xclip`) with a desktop notification (`notify-send`).
-- **Shake-to-Throw Files:** Pick photos, videos, or any files with thumbnail previews, then shake your phone to stream them to `~/Downloads/SmartScanner/` at full Wi-Fi speed via a zero-copy Rust NDK file-descriptor uploader.
-- **Zero-Tap Auto-Pairing:** Automatically discovers your PC on the same Wi-Fi network (UDP broadcast + parallel `/24` TCP `/ping` sweep), with optional **Bluetooth RFCOMM** fallback for scans.
+---
+
+## Features
+
+### 1. Zero-Tap Multi-Transport Auto-Pairing
+- **LAN Auto-Discovery:** UDP broadcast (`8788`, `SMART_SCANNER_DISCOVER`) + parallel `/24` TCP `/ping` sweep (`nativeDiscoverPcInSubnet`).
+- **Tailscale Remote Fallback:** Automatically falls back to your PC's Tailscale IP when away from home Wi-Fi.
+- **Bluetooth RFCOMM Fallback:** Optional Linux BlueZ RFCOMM server for scans, remote control, and biometric unlock when Wi-Fi is unavailable.
+- **Event-Driven Push (SSE):** Persistent `GET /events` (`text/event-stream`) connection pushes clipboard updates, PC → Phone file transfers, and terminal diffs immediately without polling (with automatic polling fallback over Bluetooth).
+
+### 2. PC Media & Volume Remote + Call Auto-Pause (**Home** Tab)
+- **MPRIS Media Controls:** Play/Pause, Previous, Next, `-10s` / `+10s` seek, and live Now Playing title/artist via `gdbus` (`org.mpris.MediaPlayer2.*`).
+- **PipeWire Volume & Mute:** Live volume slider and mute toggle (`wpctl`).
+- **Auto-Pause on Phone Call:** Automatically pauses playing PC media when a phone call rings or connects (`READ_PHONE_STATE`) and resumes when the call ends.
+
+### 3. Biometric PC Unlock (**Unlock** Tab)
+- **Fingerprint Challenge-Response:** Authenticates via Android `BiometricPrompt` / `FingerprintManager` against `/bio/challenge` and `/bio/auth` over Wi-Fi or Bluetooth RFCOMM.
+
+### 4. Wireless QR & Barcode Scanner (**Scan** Tab)
+- **Pure-Rust `rxing` Decoder:** Decodes directly on Camera2 `YUV_420_888` Y-plane frames with pinch-to-zoom (`1.0x`–`4.0x`), tap-to-focus, and torch toggle.
+- **QR Codes → Auto-Open Browser:** Scanned URLs (`http://`, `https://`, `www.`, or `MEBKM:` payloads) launch in your PC's browser (`xdg-open`, Chromium, Chrome, or Firefox).
+- **Barcodes & Text → PC Clipboard:** 1D/2D barcodes (`EAN_13`, `EAN_8`, `UPC_A`, `UPC_E`, `CODE_128`, `CODE_39`, `CODE_93`, `ITF`, `CODABAR`, `DATA_MATRIX`, `PDF_417`, `AZTEC`) copy to your PC clipboard (`wl-copy` / `xclip`) with a desktop notification (`notify-send`).
+
+### 5. Two-Way File Transfer (**Send** Tab & PC CLI)
+- **Phone → PC (Shake-to-Throw):** Pick photos, videos, or any files (or share from any Android app via Share Intent) with thumbnail previews, then shake your phone or tap **Throw Now** to stream in 4-way parallel via zero-copy `ParcelFileDescriptor` (`512 KB` buffers, `TCP_NODELAY`) to `~/Downloads/SmartScanner/`.
+- **PC → Phone (`send-to-phone.sh`):** Run `./scripts/send-to-phone.sh <file1> [file2 ...]` on your PC to queue files via `POST /pc-send`; SSE pushes them immediately to `Downloads/SmartAgent/` on your phone.
+
+### 6. Live PC, Trackpad, Terminal Mirror, Typing, Clipboard & Notifications (**More** Tab)
+- **Live PC Screen + Trackpad Mode:**
+  - Persistent 18 FPS MJPEG screen stream (`GET /screen/stream`) with Wake/Unlock (`POST /wake`), 2x Zoom, and Right-Click toggle.
+  - **Touch Mode:** Tap (left-click), double-tap (double-click), long-press (right-click), 1-finger drag, and 2-finger vertical scroll.
+  - **Trackpad Mode (`Trackpad` toggle):** Relative cursor movement (`xdotool mousemove_relative`), tap/double-tap/long-press clicks, 2-finger scroll, 3-finger horizontal swipe (`Alt+Tab` / `Alt+Shift+Tab`), and 3-finger vertical swipe (switch workspace).
+- **Live Terminal Mirror:** Streams your PC's `tmux` session (`smart-agent`) or `smart-scanner.service` logs with quick keys (`Ctrl+C`, `Enter`, `Clear`, `y`, `n`), command input, and automatic shell RC reload (`~/.config/fish/config.fish`, `~/.bashrc`, `~/.bash_aliases`, `~/.zshrc`) so new aliases sync immediately.
+- **Live Typing:** Real-time keystroke and special key forwarding (`POST /type`).
+- **Auto Clipboard Sync:** Instant two-way PC ↔ Phone clipboard synchronization.
+- **Notification & Auto-OTP Sync:** `SmartNotificationListener` forwards phone notifications to Linux `notify-send` (`POST /notify`) and automatically extracts 4–8 digit 2FA/OTP codes directly into your PC clipboard.
 
 ---
 
 ## Project Structure
 
 - [daemon/src/main.rs](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/daemon/src/main.rs) — Rust PC daemon:
-  - Wi-Fi HTTP server on `0.0.0.0:8787` (`GET /ping`, `POST /scan`, `POST /upload`) with `512 KB` `TCP_NODELAY` streaming
-  - UDP discovery responder on `0.0.0.0:8788` (`SMART_SCANNER_DISCOVER`)
-  - Linux BlueZ RFCOMM server on channel `1` (with best-effort `sdptool` SPP registration)
-  - Duplicate scan cooldown (`--cooldown-ms`) and `X-Idempotency-Key` upload deduplication (5-minute window)
-- [android/rust-core/src/lib.rs](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/android/rust-core/src/lib.rs) — Rust NDK shared library (`libsmart_scanner_core.so`, `arm64-v8a`):
-  - Pure-Rust QR/barcode decoding via `rxing` directly on Camera2 `YUV_420_888` Y-plane frames
-  - UDP/TCP subnet auto-discovery (`nativeDiscoverPcInSubnet`) & Wi-Fi scan client (`nativeSendScanWifi`)
-  - Zero-copy `ParcelFileDescriptor` streaming (`nativeSendFileFd`) with `512 KB` buffers and `TCP_NODELAY`
-- [android/src/com/smartscanner/app/MainActivity.java](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/android/src/com/smartscanner/app/MainActivity.java) — Light-mode Android SDK UI:
-  - **Index** tab: Clean hub (`Smart Agent` / `powered by librarianist`) with top-left brand logo and live PC connection pill
-  - **Scan** tab: Camera2 live preview with pinch-to-zoom (`SCALER_CROP_REGION`, `1.0x`–`4.0x`), tap-to-focus (`CONTROL_AF_REGIONS`), and torch toggle
-  - **Send** tab: Multi-file picker, thumbnail preview list (images & videos), 4-way parallel upload pool, and `SensorManager` shake-to-throw trigger with atomic queue locking
-  - **More** tab: Transport mode (`Auto` / `Wi-Fi` / `Bluetooth`), manual PC IP override, network scan, Bluetooth pairing picker, and zoom reset
+  - HTTP server (`0.0.0.0:8787`): `/ping`, `/events`, `/events/watch`, `/scan`, `/upload`, `/pc-send`, `/inbox`, `/inbox/file`, `/inbox/ack`, `/clipboard`, `/notify`, `/media`, `/screen`, `/screen/stream`, `/screen/h264`, `/mouse`, `/wake`, `/type`, `/terminal`, `/terminal/key`, `/bio/challenge`, `/bio/auth`
+  - UDP discovery responder (`0.0.0.0:8788`)
+  - Linux BlueZ RFCOMM server (channel `1`)
+  - Background clipboard watcher and shell RC auto-reload watcher
+- [android/rust-core/src/lib.rs](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/android/rust-core/src/lib.rs) — Rust NDK shared library (`libsmart_scanner_core.so`, `arm64-v8a`) for `rxing` decoding, subnet discovery, and zero-copy `ParcelFileDescriptor` uploads
+- [android/src/com/smartscanner/app/MainActivity.java](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/android/src/com/smartscanner/app/MainActivity.java) — Native Android UI, Camera2 scanner, SSE/MJPEG clients, Trackpad gestures, Media Remote, and Call Auto-Pause receiver
+- [android/src/com/smartscanner/app/SmartNotificationListener.java](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/android/src/com/smartscanner/app/SmartNotificationListener.java) — Android `NotificationListenerService` for notification & OTP forwarding
 - [systemd/smart-scanner.service](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/systemd/smart-scanner.service) — User systemd service configured to auto-start on boot
-- [scripts/](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/scripts) — Helper scripts (`build-apk.sh`, `push-adb.sh`, `run-daemon.sh`)
+- [scripts/](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/scripts) — Helper scripts (`build-apk.sh`, `push-adb.sh`, `run-daemon.sh`, `send-to-phone.sh`)
 
 ---
 
 ## Setup & Installation
 
 ### 1. Allow Wi-Fi Ports Through Firewall (Linux `ufw`)
-If `ufw` is enabled on your PC, allow the daemon's TCP and UDP ports:
 ```bash
 sudo ufw allow 8787/tcp
 sudo ufw allow 8788/udp
 ```
 
-### 2. Enable & Start the PC Daemon (Survives Reboots)
+### 2. Build & Enable the PC Daemon (`systemd --user`)
 ```bash
+(cd daemon && cargo build --release)
 mkdir -p ~/.config/systemd/user
 cp systemd/smart-scanner.service ~/.config/systemd/user/
 systemctl --user daemon-reload
@@ -48,7 +74,7 @@ systemctl --user enable --now smart-scanner.service
 loginctl enable-linger "$USER"
 ```
 
-Check status or watch live scan/upload logs anytime:
+Check status or watch live logs anytime:
 ```bash
 systemctl --user status smart-scanner.service
 journalctl --user -u smart-scanner.service -f
@@ -79,21 +105,6 @@ Connect your Android phone over USB with **USB Debugging** enabled, then run:
 ./scripts/push-adb.sh
 ```
 
----
-
-## How to Use Smart Agent
-
-1. **Automatic Pairing (Same Wi-Fi):**
-   - Make sure your phone and PC are on the same Wi-Fi network.
-   - Open **Smart Agent** — the top status pill automatically finds your PC and turns green (`Auto-paired <hostname> (<ip>:8787)`).
-   - *(Optional Bluetooth)* Pair your phone and PC in system Bluetooth settings, then go to **More → Select Paired PC (Bluetooth)**.
-
-2. **Scan QR Codes & Barcodes:**
-   - Tap **Scan** in the bottom bar.
-   - Point your camera at any QR code or barcode. Pinch to zoom (`1.0x`–`4.0x`) or tap anywhere on the preview to refocus; tap the **⚡** button for torchlight.
-   - **Links** open immediately in your PC browser; **barcodes/text** copy to your PC clipboard.
-
-3. **Shake-to-Throw Files, Photos & Videos:**
-   - Tap **Send** in the bottom bar and choose **Select Photos, Videos or Files** (single or multiple).
-   - Review the thumbnail preview list (tap **✕** on any item to remove it).
-   - **Shake your phone** (or tap **Throw Now**). The queue locks and clears immediately to prevent duplicates, and files stream in parallel to `~/Downloads/SmartScanner/` on your PC.
+### 4. One-Time Phone Permissions
+- **Notification & OTP Sync:** Go to **More → Grant Notification Access** and enable **Smart Agent Notification Sync**.
+- **Call Auto-Pause:** Tap **Auto-Pause PC Media on Call** in **More** (or accept the Phone state permission prompt) to allow `READ_PHONE_STATE`.
