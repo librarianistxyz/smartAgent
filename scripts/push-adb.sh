@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APK="$ROOT_DIR/android/smart-scanner.apk"
+APK="$ROOT_DIR/android/de-librarian.apk"
 
 if [[ ! -f "$APK" ]]; then
     echo "ERROR: APK not found at $APK. Run scripts/build-apk.sh first." >&2
@@ -15,6 +15,6 @@ adb devices -l
 echo "==> Installing $APK..."
 adb install -r -g "$APK"
 
-echo "==> Launching Smart Scanner..."
-adb shell am start -n com.smartscanner.app/.MainActivity
+echo "==> Launching De Librarian..."
+adb shell am start -n com.delibrarian.app/.MainActivity
 echo "==> Done!"

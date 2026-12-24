@@ -1,11 +1,11 @@
 [package]
-name = "smart_scanner_core"
+name = "de_librarian_core"
 version = "0.1.0"
 edition = "2021"
-description = "Rust NDK core for Smart Scanner: QR/barcode decoding (rxing) + Wi-Fi discovery and HTTP transport."
+description = "Rust NDK core for De Librarian: QR/barcode decoding (rxing) + Wi-Fi discovery and HTTP transport."
 
 [lib]
-name = "smart_scanner_core"
+name = "de_librarian_core"
 crate-type = ["cdylib"]
 
 [dependencies]

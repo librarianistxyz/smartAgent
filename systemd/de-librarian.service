@@ -1,11 +1,11 @@
 [Unit]
-Description=Smart Scanner PC Daemon (Wi-Fi + Bluetooth RFCOMM)
+Description=De Librarian PC Daemon (Wi-Fi + Bluetooth RFCOMM)
 After=network-online.target bluetooth.target graphical-session.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/home/librarianist/Documents/SCRIPTS/smart-scanner/daemon/target/release/smart-scanner-daemon
+ExecStart=/home/librarianist/Documents/SCRIPTS/de-librarian/daemon/target/release/de-librarian-daemon
 Restart=on-failure
 RestartSec=3
 Environment=DISPLAY=:0.0

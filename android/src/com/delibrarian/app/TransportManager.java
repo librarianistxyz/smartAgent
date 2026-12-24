@@ -1,4 +1,4 @@
-package com.smartscanner.app;
+package com.delibrarian.app;
 
 public class TransportManager {
     public enum Mode {

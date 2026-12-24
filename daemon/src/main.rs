@@ -15,7 +15,7 @@ const DEFAULT_HTTP_PORT: u16 = 8787;
 const DEFAULT_DISCOVERY_PORT: u16 = 8788;
 const DEFAULT_BT_CHANNEL: u8 = 1;
 const DEFAULT_COOLDOWN_MS: u64 = 2500;
-const DISCOVER_MAGIC: &str = "SMART_SCANNER_DISCOVER";
+const DISCOVER_MAGIC: &str = "DE_LIBRARIAN_DISCOVER";
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -187,7 +187,7 @@ fn detect_hostname() -> String {
             return trimmed.to_string();
         }
     }
-    std::env::var("HOSTNAME").unwrap_or_else(|_| "smart-scanner-pc".to_string())
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "de-librarian-pc".to_string())
 }
 
 fn timestamp() -> String {
@@ -335,7 +335,7 @@ fn ensure_tmux_session() -> Result<String, String> {
 
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     let status = Command::new("tmux")
-        .args(["new-session", "-d", "-s", "smart-agent", "-c", &home])
+        .args(["new-session", "-d", "-s", "de-librarian", "-c", &home])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -344,19 +344,19 @@ fn ensure_tmux_session() -> Result<String, String> {
     if !status.success() {
         return Err(format!("tmux exited with {}", status));
     }
-    Ok("smart-agent".to_string())
+    Ok("de-librarian".to_string())
 }
 
 fn capture_terminal(source: &str) -> Result<(String, String), String> {
     if source == "daemon" {
         let out = Command::new("journalctl")
-            .args(["--user", "-u", "smart-scanner.service", "-n", "80", "--no-pager"])
+            .args(["--user", "-u", "de-librarian.service", "-n", "80", "--no-pager"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .map_err(|e| format!("journalctl failed: {}", e))?;
         let text = String::from_utf8_lossy(&out.stdout).to_string();
-        return Ok(("smart-scanner.service".to_string(), text));
+        return Ok(("de-librarian.service".to_string(), text));
     }
 
     let session = ensure_tmux_session()?;
@@ -1064,7 +1064,7 @@ fn extract_otp_code(app: &str, title: &str, text: &str) -> Option<String> {
 fn send_notification_with_app(app_name: &str, title: &str, body: &str) {
     let _ = Command::new("notify-send")
         .arg("--app-name")
-        .arg(if app_name.is_empty() { "Smart Agent" } else { app_name })
+        .arg(if app_name.is_empty() { "De Librarian" } else { app_name })
         .arg(title)
         .arg(body)
         .stdin(Stdio::null())
@@ -1352,7 +1352,7 @@ fn send_notification(title: &str, body: &str) {
         body.to_string()
     };
     let _ = Command::new("notify-send")
-        .args(["--app-name=Smart Scanner", title, &truncated])
+        .args(["--app-name=De Librarian", title, &truncated])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1587,7 +1587,7 @@ fn handle_upload(
         keys.insert(idempotency_key.to_string(), now);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let save_dir = PathBuf::from(home).join("Downloads").join("SmartScanner");
+    let save_dir = PathBuf::from(home).join("Downloads").join("DeLibrarian");
     if let Err(e) = fs::create_dir_all(&save_dir) {
         let msg = format!(r#"{{"ok":false,"error":"mkdir failed: {}"}}"#, e);
         write_http_response(stream, "500 Internal Server Error", &msg);
@@ -1648,7 +1648,7 @@ fn handle_upload(
     if !state.config.no_notify {
         send_notification(
             "File received from phone",
-            &format!("{} ({}) saved to Downloads/SmartScanner", final_name, format_bytes(total)),
+            &format!("{} ({}) saved to Downloads/DeLibrarian", final_name, format_bytes(total)),
         );
     }
     let resp = serde_json::json!({
@@ -1910,7 +1910,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
     if method == "GET" && path.starts_with("/ping") {
         let resp = PingResponse {
             ok: true,
-            service: "smart-scanner",
+            service: "de-librarian",
             hostname: &state.config.hostname,
             port: state.config.port,
             bt_channel: state.config.bt_channel,
@@ -2438,7 +2438,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
             println!("[{}] OTP COPIED ({}): {}", timestamp(), app, code);
             if !state.config.no_notify {
                 send_notification_with_app(
-                    "Smart Agent OTP",
+                    "De Librarian OTP",
                     &format!("OTP Copied: {}", code),
                     &format!("{}: {}", app, if title.is_empty() { text } else { title }),
                 );
@@ -2529,7 +2529,7 @@ fn run_udp_discovery(state: Arc<AppState>) {
                 let msg = String::from_utf8_lossy(&buf[..n]);
                 if msg.trim().starts_with(DISCOVER_MAGIC) {
                     let reply = serde_json::json!({
-                        "service": "smart-scanner",
+                        "service": "de-librarian",
                         "hostname": state.config.hostname,
                         "port": state.config.port,
                         "bt_channel": state.config.bt_channel,
@@ -2745,7 +2745,7 @@ mod bluetooth {
                             if trimmed == "PING" {
                                 let pong = serde_json::json!({
                                     "ok": true,
-                                    "service": "smart-scanner",
+                                    "service": "de-librarian",
                                     "hostname": state_clone.config.hostname,
                                 });
                                 let _ = writeln!(file, "{}", pong);
@@ -2854,7 +2854,7 @@ mod bluetooth {
                                             let key = val.get("idempotency_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                             let raw_name = val.get("filename").and_then(|v| v.as_str()).unwrap_or("file.bin");
                                             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                                            let save_dir = PathBuf::from(home).join("Downloads").join("SmartScanner");
+                                            let save_dir = PathBuf::from(home).join("Downloads").join("DeLibrarian");
                                             if let Err(e) = fs::create_dir_all(&save_dir) {
                                                 serde_json::json!({"ok": false, "error": format!("mkdir: {}", e)})
                                             } else {
@@ -2908,7 +2908,7 @@ mod bluetooth {
                                                 if !state_clone.config.no_notify {
                                                     send_notification(
                                                         "File received via Bluetooth",
-                                                        &format!("{} ({}) saved to Downloads/SmartScanner", up.filename, format_bytes(up.bytes)),
+                                                        &format!("{} ({}) saved to Downloads/DeLibrarian", up.filename, format_bytes(up.bytes)),
                                                     );
                                                 }
                                                 serde_json::json!({"ok": true, "filename": up.filename, "bytes": up.bytes})
@@ -3006,7 +3006,7 @@ fn parse_args() -> Result<Config, String> {
             "--no-notify" => cfg.no_notify = true,
             "-h" | "--help" => {
                 println!(
-                    "smart-scanner-daemon\n\n\
+                    "de-librarian-daemon\n\n\
                      OPTIONS:\n\
                        --host <ADDR>           Bind address (default: 0.0.0.0)\n\
                        --port <PORT>           HTTP/Wi-Fi port (default: 8787)\n\
@@ -3060,7 +3060,7 @@ fn main() {
     });
 
     println!(
-        "=== Smart Scanner Daemon ({}) ===",
+        "=== De Librarian Daemon ({}) ===",
         state.config.hostname
     );
     let http_addr = format!("{}:{}", state.config.host, state.config.port);

@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_DIR="$ROOT_DIR/android"
 RUST_DIR="$ANDROID_DIR/rust-core"
 BUILD_DIR="$ANDROID_DIR/build"
-OUT_APK="$ANDROID_DIR/smart-scanner.apk"
+OUT_APK="$ANDROID_DIR/de-librarian.apk"
 
 # Locate JDK
 if [[ -z "${JAVA_HOME:-}" ]]; then
@@ -64,7 +64,7 @@ export AR_aarch64_linux_android="$TOOLCHAIN_BIN/llvm-ar"
 
 (cd "$RUST_DIR" && cargo build --release --target aarch64-linux-android)
 
-SO_SRC="$RUST_DIR/target/aarch64-linux-android/release/libsmart_scanner_core.so"
+SO_SRC="$RUST_DIR/target/aarch64-linux-android/release/libde_librarian_core.so"
 if [[ ! -f "$SO_SRC" ]]; then
     echo "ERROR: Missing compiled library $SO_SRC" >&2
     exit 1
@@ -73,7 +73,7 @@ fi
 # 2. Prepare clean build workspace
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/apk/lib/arm64-v8a"
-cp "$SO_SRC" "$BUILD_DIR/apk/lib/arm64-v8a/libsmart_scanner_core.so"
+cp "$SO_SRC" "$BUILD_DIR/apk/lib/arm64-v8a/libde_librarian_core.so"
 
 # 3. Compile Android resources with aapt2
 echo "==> Compiling resources with aapt2..."
@@ -103,7 +103,7 @@ mapfile -t CLASS_FILES < <(find "$BUILD_DIR/classes" -name "*.class")
     --output "$BUILD_DIR/dex" \
     "${CLASS_FILES[@]}"
 
-# 6. Package classes.dex and libsmart_scanner_core.so into APK
+# 6. Package classes.dex and libde_librarian_core.so into APK
 echo "==> Packaging APK..."
 cp "$BUILD_DIR/dex/classes.dex" "$BUILD_DIR/apk/classes.dex"
 (cd "$BUILD_DIR/apk" && zip -q -r "$BUILD_DIR/unsigned.apk" classes.dex lib/)

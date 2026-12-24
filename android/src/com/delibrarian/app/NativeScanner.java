@@ -1,8 +1,8 @@
-package com.smartscanner.app;
+package com.delibrarian.app;
 
 public final class NativeScanner {
     static {
-        System.loadLibrary("smart_scanner_core");
+        System.loadLibrary("de_librarian_core");
     }
 
     private NativeScanner() {}

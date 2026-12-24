@@ -1,8 +1,8 @@
-Smart Agent — Proprietary Binary License
+De Librarian — Proprietary Binary License
 Copyright (c) 2026 librarianist. All rights reserved.
 
 This repository hosts official prebuilt releases (APK and daemon binaries)
-and documentation for Smart Agent ("powered by librarianist").
+and documentation for De Librarian ("powered by librarianist").
 
 1. Permitted Use:
    You may download and run the official prebuilt binaries on your personal
@@ -14,13 +14,13 @@ and documentation for Smart Agent ("powered by librarianist").
    - Redistribute, re-upload, or sell the binaries or modified versions thereof.
    - Reverse-engineer, decompile, disassemble, or extract source code/assets
      from the APK or daemon binaries, except where explicitly permitted by law.
-   - Remove, alter, or obscure the "Smart Agent" or "powered by librarianist"
+   - Remove, alter, or obscure the "De Librarian" or "powered by librarianist"
      branding, copyright, or attribution notices.
 
 3. Contributions:
    Feedback, bug reports, feature requests, translations, and documentation
    contributions submitted via GitHub Issues or Pull Requests may be
-   incorporated into Smart Agent by the author.
+   incorporated into De Librarian by the author.
 
 4. Disclaimer:
    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR

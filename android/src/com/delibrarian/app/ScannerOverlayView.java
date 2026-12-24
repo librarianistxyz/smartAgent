@@ -1,4 +1,4 @@
-package com.smartscanner.app;
+package com.delibrarian.app;
 
 import android.content.Context;
 import android.graphics.Canvas;

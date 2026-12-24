@@ -1,4 +1,4 @@
-package com.smartscanner.app;
+package com.delibrarian.app;
 
 import android.animation.ArgbEvaluator;
 import android.animation.ValueAnimator;
@@ -135,7 +135,7 @@ import javax.crypto.spec.SecretKeySpec;
 public class MainActivity extends Activity implements SensorEventListener {
     private static final int REQ_PERMISSIONS = 42;
     private static final int REQ_PICK_FILES = 43;
-    private static final String PREFS = "smart_scanner_prefs";
+    private static final String PREFS = "de_librarian_prefs";
     private static final String KEY_HOST = "pc_host";
     private static final String KEY_TAILSCALE_HOST = "tailscale_host";
     private static final String DEFAULT_TAILSCALE_HOST = "100.81.150.86:8787";
@@ -752,7 +752,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             try {
                 startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
             } catch (Exception e) {
-                Toast.makeText(this, "Open Settings → Notification Access → Smart Agent", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "Open Settings → Notification Access → De Librarian", Toast.LENGTH_LONG).show();
             }
         });
         btnCallAutoPause.setOnClickListener(v -> {
@@ -835,7 +835,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                         discoverPcAsync();
                     } else {
                         String ping = NativeScanner.nativePingPc(h, transport.getPort());
-                        if (ping == null || ping.startsWith("ERR:") || !ping.contains("smart-scanner")) {
+                        if (ping == null || ping.startsWith("ERR:") || !ping.contains("de-librarian")) {
                             wifiReachable = false;
                 stopSseStream();
                 stopScreenStream();
@@ -963,7 +963,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                         runOnUiThread(() -> {
                             statusDot.setBackgroundResource(R.drawable.status_dot_green);
                             statusText.setText("Received from PC: " + fname);
-                            Toast.makeText(this, "Saved to Downloads/SmartAgent: " + fname, Toast.LENGTH_SHORT).show();
+                            Toast.makeText(this, "Saved to Downloads/DeLibrarian: " + fname, Toast.LENGTH_SHORT).show();
                         });
                     }
                 }
@@ -989,7 +989,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 if (Build.VERSION.SDK_INT >= 29) {
                     ContentValues cv = new ContentValues();
                     cv.put(MediaStore.Downloads.DISPLAY_NAME, filename);
-                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/SmartAgent");
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DeLibrarian");
                     cv.put(MediaStore.Downloads.IS_PENDING, 1);
                     Uri outUri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                     if (outUri == null) return false;
@@ -1007,7 +1007,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                     getContentResolver().update(outUri, cv, null, null);
                     return true;
                 } else {
-                    File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "SmartAgent");
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DeLibrarian");
                     if (!dir.exists()) dir.mkdirs();
                     File outFile = new File(dir, filename);
                     try (OutputStream os = new FileOutputStream(outFile)) {
@@ -1185,7 +1185,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                     String lanIp = extractHostOnly(savedLan);
                     int lanPort = extractPort(savedLan);
                     String ping = NativeScanner.nativePingPc(lanIp, lanPort);
-                    if (ping != null && !ping.startsWith("ERR:") && ping.contains("smart-scanner")) {
+                    if (ping != null && !ping.startsWith("ERR:") && ping.contains("de-librarian")) {
                         wifiReachable = true;
                         transport.setEndpoint(savedLan);
                         refreshStatusBanner();
@@ -1225,7 +1225,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                     String tsHost = extractHostOnly(ts);
                     int tsPort = extractPort(ts);
                     String ping = NativeScanner.nativePingPc(tsHost, tsPort);
-                    if (ping != null && !ping.startsWith("ERR:") && ping.contains("smart-scanner")) {
+                    if (ping != null && !ping.startsWith("ERR:") && ping.contains("de-librarian")) {
                         wifiReachable = true;
                         transport.setEndpoint(ts);
                         ensureSseStream();
@@ -1429,7 +1429,7 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     private void startCameraThread() {
         if (cameraThread == null) {
-            cameraThread = new HandlerThread("SmartScannerCamera");
+            cameraThread = new HandlerThread("DeLibrarianCamera");
             cameraThread.start();
             cameraHandler = new Handler(cameraThread.getLooper());
         }
@@ -2204,7 +2204,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                     statusDot.setBackgroundResource(R.drawable.status_dot_green);
                     statusText.setText("Threw " + okCount + (okCount == 1 ? " file to PC ✓" : " files to PC ✓"));
                     lastFormatText.setText("FILE");
-                    lastResultText.setText("Saved to PC ~/Downloads/SmartScanner");
+                    lastResultText.setText("Saved to PC ~/Downloads/DeLibrarian");
                 });
             } else {
                 runOnUiThread(() -> {
@@ -2391,7 +2391,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                         lastSyncedClipText = text;
                         runOnUiThread(() -> {
                             if (clipboardManager != null) {
-                                clipboardManager.setPrimaryClip(ClipData.newPlainText("Smart Agent", text));
+                                clipboardManager.setPrimaryClip(ClipData.newPlainText("De Librarian", text));
                             }
                             if (clipSyncPreview != null) {
                                 clipSyncPreview.setText("PC → Phone: " + text);
@@ -2418,7 +2418,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                                 runOnUiThread(() -> {
                                     statusDot.setBackgroundResource(R.drawable.status_dot_green);
                                     statusText.setText("Received from PC: " + fname);
-                                    Toast.makeText(this, "Saved to Downloads/SmartAgent: " + fname, Toast.LENGTH_SHORT).show();
+                                    Toast.makeText(this, "Saved to Downloads/DeLibrarian: " + fname, Toast.LENGTH_SHORT).show();
                                 });
                             }
                         }
@@ -3269,7 +3269,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                         lastSyncedClipText = text;
                         runOnUiThread(() -> {
                             if (clipboardManager != null) {
-                                clipboardManager.setPrimaryClip(ClipData.newPlainText("Smart Agent", text));
+                                clipboardManager.setPrimaryClip(ClipData.newPlainText("De Librarian", text));
                             }
                             if (clipSyncPreview != null) {
                                 clipSyncPreview.setText("PC → Phone: " + text);
@@ -3508,7 +3508,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 }
             }
 
-            // 2. Fallback: proxy through Smart Agent daemon HTTP port 8787 (works even when ufw blocks 29422)
+            // 2. Fallback: proxy through De Librarian daemon HTTP port 8787 (works even when ufw blocks 29422)
             for (String h : hosts) {
                 String lbl = h.startsWith("100.") ? "Tailscale" : "Wi-Fi (" + h + ")";
                 if (tryBioHttp(h, transport.getPort(), lbl)) {

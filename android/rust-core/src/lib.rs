@@ -18,7 +18,7 @@ use std::thread;
 use std::time::Duration;
 
 const DISCOVER_PORT: u16 = 8788;
-const DISCOVER_MAGIC: &[u8] = b"SMART_SCANNER_DISCOVER";
+const DISCOVER_MAGIC: &[u8] = b"DE_LIBRARIAN_DISCOVER";
 
 /// Copy the Y (luminance) plane from Android's ImageFormat.YUV_420_888 into a
 /// tightly packed grayscale buffer and apply clockwise rotation so barcodes
@@ -119,15 +119,15 @@ fn get_string(env: &mut JNIEnv, js: &JString) -> String {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeVersion(
+pub extern "system" fn Java_com_delibrarian_app_NativeScanner_nativeVersion(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    jstring_from_str(&mut env, concat!("smart_scanner_core v", env!("CARGO_PKG_VERSION")))
+    jstring_from_str(&mut env, concat!("de_librarian_core v", env!("CARGO_PKG_VERSION")))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeScanYuv(
+pub extern "system" fn Java_com_delibrarian_app_NativeScanner_nativeScanYuv(
     mut env: JNIEnv,
     _class: JClass,
     y_data: JByteArray,
@@ -179,7 +179,7 @@ pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeScanYuv(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeBuildJsonPayload(
+pub extern "system" fn Java_com_delibrarian_app_NativeScanner_nativeBuildJsonPayload(
     mut env: JNIEnv,
     _class: JClass,
     format: JString,
@@ -213,7 +213,7 @@ fn probe_tcp_ping(ip: Ipv4Addr, port: u16, timeout_ms: u64) -> Option<String> {
     let _ = stream.read_to_string(&mut resp);
     let (_, body) = resp.split_once("\r\n\r\n")?;
     let val = serde_json::from_str::<serde_json::Value>(body).ok()?;
-    if val.get("service").and_then(|v| v.as_str()) == Some("smart-scanner") {
+    if val.get("service").and_then(|v| v.as_str()) == Some("de-librarian") {
         let p = val.get("port").and_then(|v| v.as_u64()).unwrap_or(port as u64);
         let host = val.get("hostname").and_then(|v| v.as_str()).unwrap_or("PC");
         return Some(format!("{}:{}|{}", ip, p, host));
@@ -302,7 +302,7 @@ fn discover_pc_impl(timeout_ms: jint, local_ip: &str) -> Option<String> {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeDiscoverPc(
+pub extern "system" fn Java_com_delibrarian_app_NativeScanner_nativeDiscoverPc(
     mut env: JNIEnv,
     _class: JClass,
     timeout_ms: jint,
@@ -314,7 +314,7 @@ pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeDiscoverPc(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeDiscoverPcInSubnet(
+pub extern "system" fn Java_com_delibrarian_app_NativeScanner_nativeDiscoverPcInSubnet(
     mut env: JNIEnv,
     _class: JClass,
     timeout_ms: jint,
@@ -383,7 +383,7 @@ fn http_request(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativePingPc(
+pub extern "system" fn Java_com_delibrarian_app_NativeScanner_nativePingPc(
     mut env: JNIEnv,
     _class: JClass,
     host: JString,
@@ -397,7 +397,7 @@ pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativePingPc(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeSendScanWifi(
+pub extern "system" fn Java_com_delibrarian_app_NativeScanner_nativeSendScanWifi(
     mut env: JNIEnv,
     _class: JClass,
     host: JString,
@@ -428,7 +428,7 @@ pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeSendScanWif
 /// Stream a file directly from a detached Android ParcelFileDescriptor over a
 /// TCP_NODELAY socket using 512 KB buffers (zero JVM byte-array copies).
 #[no_mangle]
-pub extern "system" fn Java_com_smartscanner_app_NativeScanner_nativeSendFileFd(
+pub extern "system" fn Java_com_delibrarian_app_NativeScanner_nativeSendFileFd(
     mut env: JNIEnv,
     _class: JClass,
     host: JString,

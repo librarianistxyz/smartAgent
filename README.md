@@ -1,13 +1,13 @@
-# Smart Agent
+# De Librarian
 
-**Smart Agent** (`com.smartscanner.app`) is a local-first Android ↔ Linux PC bridge built with a Rust PC daemon, a Rust NDK Android core, and a native Android SDK client.
+**De Librarian** (`com.delibrarian.app`) is a local-first Android ↔ Linux PC bridge built with a Rust PC daemon, a Rust NDK Android core, and a native Android SDK client.
 
 ---
 
 ## Features
 
 ### 1. Zero-Tap Multi-Transport Auto-Pairing
-- **LAN Auto-Discovery:** UDP broadcast (`8788`, `SMART_SCANNER_DISCOVER`) + parallel `/24` TCP `/ping` sweep (`nativeDiscoverPcInSubnet`).
+- **LAN Auto-Discovery:** UDP broadcast (`8788`, `DE_LIBRARIAN_DISCOVER`) + parallel `/24` TCP `/ping` sweep (`nativeDiscoverPcInSubnet`).
 - **Tailscale Remote Fallback:** Automatically falls back to your PC's Tailscale IP when away from home Wi-Fi.
 - **Bluetooth RFCOMM Fallback:** Optional Linux BlueZ RFCOMM server for scans, remote control, and biometric unlock when Wi-Fi is unavailable.
 - **Event-Driven Push (SSE):** Persistent `GET /events` (`text/event-stream`) connection pushes clipboard updates, PC → Phone file transfers, and terminal diffs immediately without polling (with automatic polling fallback over Bluetooth).
@@ -26,15 +26,15 @@
 - **Barcodes & Text → PC Clipboard:** 1D/2D barcodes (`EAN_13`, `EAN_8`, `UPC_A`, `UPC_E`, `CODE_128`, `CODE_39`, `CODE_93`, `ITF`, `CODABAR`, `DATA_MATRIX`, `PDF_417`, `AZTEC`) copy to your PC clipboard (`wl-copy` / `xclip`) with a desktop notification (`notify-send`).
 
 ### 5. Two-Way File Transfer (**Send** Tab & PC CLI)
-- **Phone → PC (Shake-to-Throw):** Pick photos, videos, or any files (or share from any Android app via Share Intent) with thumbnail previews, then shake your phone or tap **Throw Now** to stream in 4-way parallel via zero-copy `ParcelFileDescriptor` (`512 KB` buffers, `TCP_NODELAY`) to `~/Downloads/SmartScanner/`.
-- **PC → Phone (`send-to-phone.sh`):** Run `./scripts/send-to-phone.sh <file1> [file2 ...]` on your PC to queue files via `POST /pc-send`; SSE pushes them immediately to `Downloads/SmartAgent/` on your phone.
+- **Phone → PC (Shake-to-Throw):** Pick photos, videos, or any files (or share from any Android app via Share Intent) with thumbnail previews, then shake your phone or tap **Throw Now** to stream in 4-way parallel via zero-copy `ParcelFileDescriptor` (`512 KB` buffers, `TCP_NODELAY`) to `~/Downloads/DeLibrarian/`.
+- **PC → Phone (`send-to-phone.sh`):** Run `./scripts/send-to-phone.sh <file1> [file2 ...]` on your PC to queue files via `POST /pc-send`; SSE pushes them immediately to `Downloads/DeLibrarian/` on your phone.
 
 ### 6. Live PC, Trackpad, Terminal Mirror, Typing, Clipboard & Notifications (**More** Tab)
 - **Live PC Screen + Trackpad Mode:**
   - Persistent 18 FPS MJPEG screen stream (`GET /screen/stream`) with Wake/Unlock (`POST /wake`), 2x Zoom, and Right-Click toggle.
   - **Touch Mode:** Tap (left-click), double-tap (double-click), long-press (right-click), 1-finger drag, and 2-finger vertical scroll.
   - **Trackpad Mode (`Trackpad` toggle):** Relative cursor movement (`xdotool mousemove_relative`), tap/double-tap/long-press clicks, 2-finger scroll, 3-finger horizontal swipe (`Alt+Tab` / `Alt+Shift+Tab`), and 3-finger vertical swipe (switch workspace).
-- **Live Terminal Mirror:** Streams your PC's `tmux` session (`smart-agent`) or `smart-scanner.service` logs with quick keys (`Ctrl+C`, `Enter`, `Clear`, `y`, `n`), command input, and automatic shell RC reload (`~/.config/fish/config.fish`, `~/.bashrc`, `~/.bash_aliases`, `~/.zshrc`) so new aliases sync immediately.
+- **Live Terminal Mirror:** Streams your PC's `tmux` session (`de-librarian`) or `de-librarian.service` logs with quick keys (`Ctrl+C`, `Enter`, `Clear`, `y`, `n`), command input, and automatic shell RC reload (`~/.config/fish/config.fish`, `~/.bashrc`, `~/.bash_aliases`, `~/.zshrc`) so new aliases sync immediately.
 - **Live Typing:** Real-time keystroke and special key forwarding (`POST /type`).
 - **Auto Clipboard Sync:** Instant two-way PC ↔ Phone clipboard synchronization.
 - **Notification & Auto-OTP Sync:** `SmartNotificationListener` forwards phone notifications to Linux `notify-send` (`POST /notify`) and automatically extracts 4–8 digit 2FA/OTP codes directly into your PC clipboard.
@@ -43,16 +43,16 @@
 
 ## Project Structure
 
-- [daemon/src/main.rs](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/daemon/src/main.rs) — Rust PC daemon:
+- [daemon/src/main.rs](file:///home/librarianist/Documents/SCRIPTS/de-librarian/daemon/src/main.rs) — Rust PC daemon:
   - HTTP server (`0.0.0.0:8787`): `/ping`, `/events`, `/events/watch`, `/scan`, `/upload`, `/pc-send`, `/inbox`, `/inbox/file`, `/inbox/ack`, `/clipboard`, `/notify`, `/media`, `/screen`, `/screen/stream`, `/screen/h264`, `/mouse`, `/wake`, `/type`, `/terminal`, `/terminal/key`, `/bio/challenge`, `/bio/auth`
   - UDP discovery responder (`0.0.0.0:8788`)
   - Linux BlueZ RFCOMM server (channel `1`)
   - Background clipboard watcher and shell RC auto-reload watcher
-- [android/rust-core/src/lib.rs](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/android/rust-core/src/lib.rs) — Rust NDK shared library (`libsmart_scanner_core.so`, `arm64-v8a`) for `rxing` decoding, subnet discovery, and zero-copy `ParcelFileDescriptor` uploads
-- [android/src/com/smartscanner/app/MainActivity.java](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/android/src/com/smartscanner/app/MainActivity.java) — Native Android UI, Camera2 scanner, SSE/MJPEG clients, Trackpad gestures, Media Remote, and Call Auto-Pause receiver
-- [android/src/com/smartscanner/app/SmartNotificationListener.java](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/android/src/com/smartscanner/app/SmartNotificationListener.java) — Android `NotificationListenerService` for notification & OTP forwarding
-- [systemd/smart-scanner.service](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/systemd/smart-scanner.service) — User systemd service configured to auto-start on boot
-- [scripts/](file:///home/librarianist/Documents/SCRIPTS/smart-scanner/scripts) — Helper scripts (`build-apk.sh`, `push-adb.sh`, `run-daemon.sh`, `send-to-phone.sh`)
+- [android/rust-core/src/lib.rs](file:///home/librarianist/Documents/SCRIPTS/de-librarian/android/rust-core/src/lib.rs) — Rust NDK shared library (`libde_librarian_core.so`, `arm64-v8a`) for `rxing` decoding, subnet discovery, and zero-copy `ParcelFileDescriptor` uploads
+- [android/src/com/delibrarian/app/MainActivity.java](file:///home/librarianist/Documents/SCRIPTS/de-librarian/android/src/com/delibrarian/app/MainActivity.java) — Native Android UI, Camera2 scanner, SSE/MJPEG clients, Trackpad gestures, Media Remote, and Call Auto-Pause receiver
+- [android/src/com/delibrarian/app/SmartNotificationListener.java](file:///home/librarianist/Documents/SCRIPTS/de-librarian/android/src/com/delibrarian/app/SmartNotificationListener.java) — Android `NotificationListenerService` for notification & OTP forwarding
+- [systemd/de-librarian.service](file:///home/librarianist/Documents/SCRIPTS/de-librarian/systemd/de-librarian.service) — User systemd service configured to auto-start on boot
+- [scripts/](file:///home/librarianist/Documents/SCRIPTS/de-librarian/scripts) — Helper scripts (`build-apk.sh`, `push-adb.sh`, `run-daemon.sh`, `send-to-phone.sh`)
 
 ---
 
@@ -68,16 +68,16 @@ sudo ufw allow 8788/udp
 ```bash
 (cd daemon && cargo build --release)
 mkdir -p ~/.config/systemd/user
-cp systemd/smart-scanner.service ~/.config/systemd/user/
+cp systemd/de-librarian.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now smart-scanner.service
+systemctl --user enable --now de-librarian.service
 loginctl enable-linger "$USER"
 ```
 
 Check status or watch live logs anytime:
 ```bash
-systemctl --user status smart-scanner.service
-journalctl --user -u smart-scanner.service -f
+systemctl --user status de-librarian.service
+journalctl --user -u de-librarian.service -f
 ```
 
 Or run manually in a terminal:
@@ -106,5 +106,5 @@ Connect your Android phone over USB with **USB Debugging** enabled, then run:
 ```
 
 ### 4. One-Time Phone Permissions
-- **Notification & OTP Sync:** Go to **More → Grant Notification Access** and enable **Smart Agent Notification Sync**.
+- **Notification & OTP Sync:** Go to **More → Grant Notification Access** and enable **De Librarian Notification Sync**.
 - **Call Auto-Pause:** Tap **Auto-Pause PC Media on Call** in **More** (or accept the Phone state permission prompt) to allow `READ_PHONE_STATE`.

@@ -173,7 +173,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Smart Agent"
+                    android:text="De Librarian"
                     android:textColor="@color/text_primary"
                     android:textSize="28sp"
                     android:textStyle="bold" />
@@ -259,7 +259,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent" />
 
-            <com.smartscanner.app.ScannerOverlayView
+            <com.delibrarian.app.ScannerOverlayView
                 android:id="@+id/scanner_overlay"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent" />
@@ -1152,7 +1152,7 @@
                 android:layout_height="36dp"
                 android:src="@drawable/brand_logo"
                 android:scaleType="centerCrop"
-                android:contentDescription="Smart Agent" />
+                android:contentDescription="De Librarian" />
 
             <LinearLayout
                 android:id="@+id/status_pill"

@@ -29,5 +29,5 @@ with urllib.request.urlopen(req, timeout=5) as r:
 done
 
 if command -v notify-send >/dev/null 2>&1 && [[ $SENT -gt 0 ]]; then
-    notify-send --app-name="Smart Agent" "Sending to Phone" "Queued $SENT file(s) for Smart Agent"
+    notify-send --app-name="De Librarian" "Sending to Phone" "Queued $SENT file(s) for De Librarian"
 fi

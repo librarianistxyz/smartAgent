@@ -1,4 +1,4 @@
-package com.smartscanner.app;
+package com.delibrarian.app;
 
 import android.app.Notification;
 import android.content.Context;
@@ -17,7 +17,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class SmartNotificationListener extends NotificationListenerService {
-    private static final String PREFS_NAME = "smart_scanner_prefs";
+    private static final String PREFS_NAME = "de_librarian_prefs";
     private static final String KEY_HOST = "pc_host";
     private static final String KEY_NOTIF_SYNC = "notif_sync_enabled";
 

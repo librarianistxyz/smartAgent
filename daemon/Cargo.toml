@@ -1,8 +1,8 @@
 [package]
-name = "smart-scanner-daemon"
+name = "de-librarian-daemon"
 version = "0.1.0"
 edition = "2021"
-description = "PC daemon for Smart Scanner: receives QR/barcode scans over Wi-Fi or Bluetooth RFCOMM and opens links or copies barcodes."
+description = "PC daemon for De Librarian: receives QR/barcode scans over Wi-Fi or Bluetooth RFCOMM and opens links or copies barcodes."
 
 [dependencies]
 libc = "0.2"
