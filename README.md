@@ -64,7 +64,15 @@ sudo ufw allow 8787/tcp
 sudo ufw allow 8788/udp
 ```
 
-### 2. Build & Enable the PC Daemon (`systemd --user`)
+### 2. Install & Start the PC Daemon
+
+**Quick Install (Recommended — prebuilt Linux binary + auto-start systemd service):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/librarianistxyz/smartAgent/master/scripts/install.sh | bash
+```
+This downloads the latest `de-librarian-daemon` binary to `~/.local/bin/`, verifies its SHA256 checksum, writes `~/.config/systemd/user/de-librarian.service`, enables and starts it immediately, and checks optional runtime tools (`notify-send`, `xclip`/`wl-copy`, `xdotool`, `gdbus`, `wpctl`, `tmux`).
+
+**Or Build & Enable from Source (`systemd --user`):**
 ```bash
 (cd daemon && cargo build --release)
 mkdir -p ~/.config/systemd/user
