@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -124,6 +126,46 @@ struct InboxItem {
     path: PathBuf,
 }
 
+struct WatchState {
+    screen: bool,
+    screen_w: u32,
+    terminal: bool,
+    term_source: String,
+}
+
+struct EventBus {
+    seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl EventBus {
+    fn new() -> Self {
+        Self {
+            seq: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn current_seq(&self) -> u64 {
+        *self.seq.lock().unwrap()
+    }
+
+    fn notify(&self) {
+        let mut seq = self.seq.lock().unwrap();
+        *seq = seq.saturating_add(1);
+        self.cv.notify_all();
+    }
+
+    fn wait_timeout(&self, seen_seq: u64, timeout: Duration) -> u64 {
+        let guard = self.seq.lock().unwrap();
+        if *guard != seen_seq {
+            return *guard;
+        }
+        let (guard, _) = self.cv.wait_timeout(guard, timeout).unwrap();
+        *guard
+    }
+}
+
 struct AppState {
     config: Config,
     deduper: Mutex<Deduper>,
@@ -132,6 +174,10 @@ struct AppState {
     inbox: Mutex<Vec<InboxItem>>,
     next_inbox_id: Mutex<u64>,
     bio_sessions: Mutex<HashMap<String, TcpStream>>,
+    events: EventBus,
+    watch: Mutex<WatchState>,
+    display_geom: Mutex<(i32, i32, Instant)>,
+    media_paused_by_call: Mutex<bool>,
 }
 
 fn detect_hostname() -> String {
@@ -255,11 +301,18 @@ fn run_clipboard_watcher(state: Arc<AppState>) {
     loop {
         thread::sleep(Duration::from_millis(400));
         if let Some(current) = read_from_clipboard() {
-            let mut clip = state.clipboard.lock().unwrap();
-            if current != clip.text {
-                clip.text = current;
-                clip.seq = clip.seq.saturating_add(1);
-                clip.origin = "pc".to_string();
+            let mut changed = false;
+            {
+                let mut clip = state.clipboard.lock().unwrap();
+                if current != clip.text {
+                    clip.text = current;
+                    clip.seq = clip.seq.saturating_add(1);
+                    clip.origin = "pc".to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                state.events.notify();
             }
         }
     }
@@ -425,45 +478,357 @@ fn capture_screen_jpeg(target_w: u32) -> Result<(Vec<u8>, i32, i32), String> {
     Ok((out.stdout, w, h))
 }
 
-fn control_mouse(action: &str, nx: f64, ny: f64) -> Result<(), String> {
+fn get_cached_display_geometry(state: &AppState, display: &str) -> (i32, i32) {
+    {
+        let geom = state.display_geom.lock().unwrap();
+        if geom.0 > 0 && geom.1 > 0 && geom.2.elapsed() < Duration::from_secs(10) {
+            return (geom.0, geom.1);
+        }
+    }
+    let (w, h) = get_display_geometry(display);
+    let mut geom = state.display_geom.lock().unwrap();
+    *geom = (w, h, Instant::now());
+    (w, h)
+}
+
+fn handle_screen_h264_stream(mut stream: TcpStream, state: Arc<AppState>, path: &str) {
+    let target_w: u32 = query_param(path, "w")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1280)
+        .clamp(480, 1920);
+    let fps: u32 = query_param(path, "fps")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30)
+        .clamp(10, 60);
+
     let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
-    let (w, h) = get_display_geometry(&display);
+    let (w, h) = get_cached_display_geometry(&state, &display);
+    let out_w = (target_w as i32).min(w.max(640)) & !1;
+    let out_h = (((h as i64 * out_w as i64) / w.max(1) as i64) as i32) & !1;
+    let size_arg = format!("{}x{}", w, h);
+    let scale_arg = format!("scale={}:{},format=yuv420p", out_w, out_h.max(240));
+    let fps_arg = fps.to_string();
+
+    let mut child = match Command::new("ffmpeg")
+        .env("DISPLAY", &display)
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "x11grab",
+            "-framerate",
+            &fps_arg,
+            "-draw_mouse",
+            "1",
+            "-video_size",
+            &size_arg,
+            "-i",
+            &display,
+            "-vf",
+            &scale_arg,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-profile:v",
+            "baseline",
+            "-level",
+            "3.1",
+            "-g",
+            &fps_arg,
+            "-bf",
+            "0",
+            "-b:v",
+            "2200k",
+            "-maxrate",
+            "3200k",
+            "-bufsize",
+            "1000k",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let body = serde_json::json!({"ok": false, "error": format!("ffmpeg h264 spawn failed: {}", e)}).to_string();
+            write_http_response(&mut stream, "500 Internal Server Error", &body);
+            return;
+        }
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        write_http_response(&mut stream, "500 Internal Server Error", r#"{"ok":false,"error":"no ffmpeg stdout"}"#);
+        return;
+    };
+
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-h264-nalu\r\nX-Video-Width: {}\r\nX-Video-Height: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        out_w,
+        out_h.max(240)
+    );
+    if stream.write_all(headers.as_bytes()).is_err() || stream.flush().is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
+
+    let mut buf = Vec::with_capacity(256 * 1024);
+    let mut chunk = [0u8; 64 * 1024];
+
+    fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
+        if data.len() < from + 4 {
+            return None;
+        }
+        let mut i = from;
+        while i + 3 < data.len() {
+            if data[i] == 0x00 && data[i + 1] == 0x00 {
+                if data[i + 2] == 0x01 {
+                    return Some(i);
+                }
+                if i + 4 <= data.len() && data[i + 2] == 0x00 && data[i + 3] == 0x01 {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                loop {
+                    let Some(start) = find_start_code(&buf, 0) else {
+                        if buf.len() > 4 {
+                            let keep = buf.len() - 4;
+                            buf.drain(0..keep);
+                        }
+                        break;
+                    };
+                    if start > 0 {
+                        buf.drain(0..start);
+                    }
+                    let next_search = if buf.len() >= 4 && buf[2] == 0x00 { 4 } else { 3 };
+                    let Some(end) = find_start_code(&buf, next_search) else {
+                        break;
+                    };
+                    let nalu = &buf[..end];
+                    let len_be = (nalu.len() as u32).to_be_bytes();
+                    if stream.write_all(&len_be).is_err()
+                        || stream.write_all(nalu).is_err()
+                        || stream.flush().is_err()
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    buf.drain(0..end);
+                }
+                if buf.len() > 2 * 1024 * 1024 {
+                    buf.clear();
+                }
+            }
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn handle_screen_mjpeg_stream(mut stream: TcpStream, state: Arc<AppState>, path: &str) {
+    let target_w: u32 = query_param(path, "w")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(840)
+        .clamp(320, 1280);
+    let fps: u32 = query_param(path, "fps")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(18)
+        .clamp(5, 30);
+
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+    let (w, h) = get_cached_display_geometry(&state, &display);
+    let size_arg = format!("{}x{}", w, h);
+    let scale_arg = format!("scale={}:-1", target_w);
+    let fps_arg = fps.to_string();
+
+    let mut child = match Command::new("ffmpeg")
+        .env("DISPLAY", &display)
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "x11grab",
+            "-framerate",
+            &fps_arg,
+            "-draw_mouse",
+            "1",
+            "-video_size",
+            &size_arg,
+            "-i",
+            &display,
+            "-vf",
+            &scale_arg,
+            "-q:v",
+            "9",
+            "-f",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let body = serde_json::json!({"ok": false, "error": format!("ffmpeg spawn failed: {}", e)}).to_string();
+            write_http_response(&mut stream, "500 Internal Server Error", &body);
+            return;
+        }
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        write_http_response(&mut stream, "500 Internal Server Error", r#"{"ok":false,"error":"no ffmpeg stdout"}"#);
+        return;
+    };
+
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if stream.write_all(headers.as_bytes()).is_err() || stream.flush().is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
+
+    let mut buf = Vec::with_capacity(256 * 1024);
+    let mut chunk = [0u8; 64 * 1024];
+    let mut frame_start: Option<usize> = None;
+
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let prev_len = buf.len();
+                buf.extend_from_slice(&chunk[..n]);
+
+                loop {
+                    if frame_start.is_none() {
+                        let search_from = prev_len.saturating_sub(1);
+                        let mut found = None;
+                        for i in search_from..buf.len().saturating_sub(1) {
+                            if buf[i] == 0xFF && buf[i + 1] == 0xD8 {
+                                found = Some(i);
+                                break;
+                            }
+                        }
+                        if let Some(pos) = found {
+                            if pos > 0 {
+                                buf.drain(0..pos);
+                            }
+                            frame_start = Some(0);
+                        } else {
+                            if buf.len() > 1 {
+                                let last = buf[buf.len() - 1];
+                                buf.clear();
+                                buf.push(last);
+                            }
+                            break;
+                        }
+                    }
+
+                    if let Some(start) = frame_start {
+                        let mut end_pos = None;
+                        for i in (start + 2)..buf.len().saturating_sub(1) {
+                            if buf[i] == 0xFF && buf[i + 1] == 0xD9 {
+                                end_pos = Some(i + 2);
+                                break;
+                            }
+                        }
+                        if let Some(end) = end_pos {
+                            let jpeg = &buf[start..end];
+                            let part_hdr = format!(
+                                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                                jpeg.len()
+                            );
+                            if stream.write_all(part_hdr.as_bytes()).is_err()
+                                || stream.write_all(jpeg).is_err()
+                                || stream.write_all(b"\r\n").is_err()
+                                || stream.flush().is_err()
+                            {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return;
+                            }
+                            buf.drain(0..end);
+                            frame_start = None;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                if buf.len() > 4 * 1024 * 1024 {
+                    buf.clear();
+                    frame_start = None;
+                }
+            }
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn control_mouse_ext(state: &AppState, action: &str, nx: f64, ny: f64, dx: i32, dy: i32) -> Result<(), String> {
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+    let dxs = dx.to_string();
+    let dys = dy.to_string();
+
+    let (w, h) = get_cached_display_geometry(state, &display);
     let x = ((nx.clamp(0.0, 1.0)) * (w as f64)).round() as i32;
     let y = ((ny.clamp(0.0, 1.0)) * (h as f64)).round() as i32;
     let xs = x.to_string();
     let ys = y.to_string();
 
-    let mut args: Vec<&str> = vec!["mousemove", "--sync", &xs, &ys];
-    match action {
-        "click" => {
-            args.push("click");
-            args.push("1");
-        }
-        "rclick" => {
-            args.push("click");
-            args.push("3");
-        }
-        "dclick" => {
-            args.push("click");
-            args.push("--repeat");
-            args.push("2");
-            args.push("1");
-        }
-        "scroll_up" => {
-            args.push("click");
-            args.push("--repeat");
-            args.push("3");
-            args.push("4");
-        }
-        "scroll_down" => {
-            args.push("click");
-            args.push("--repeat");
-            args.push("3");
-            args.push("5");
-        }
-        "move" => {}
+    let args: Vec<&str> = match action {
+        "rmove" => vec!["mousemove_relative", "--", &dxs, &dys],
+        "click_cur" => vec!["click", "1"],
+        "rclick_cur" => vec!["click", "3"],
+        "dclick_cur" => vec!["click", "--repeat", "2", "1"],
+        "down_cur" => vec!["mousedown", "1"],
+        "up_cur" => vec!["mouseup", "1"],
+        "scroll_up_cur" => vec!["click", "--repeat", "2", "4"],
+        "scroll_down_cur" => vec!["click", "--repeat", "2", "5"],
+        "alt_tab" => vec!["key", "alt+Tab"],
+        "alt_shift_tab" => vec!["key", "alt+Shift+Tab"],
+        "ws_next" => vec!["key", "ctrl+alt+Right"],
+        "ws_prev" => vec!["key", "ctrl+alt+Left"],
+        "click" => vec!["mousemove", &xs, &ys, "click", "1"],
+        "rclick" => vec!["mousemove", &xs, &ys, "click", "3"],
+        "dclick" => vec!["mousemove", &xs, &ys, "click", "--repeat", "2", "1"],
+        "down" => vec!["mousemove", &xs, &ys, "mousedown", "1"],
+        "up" => vec!["mousemove", &xs, &ys, "mouseup", "1"],
+        "scroll_up" => vec!["mousemove", &xs, &ys, "click", "--repeat", "3", "4"],
+        "scroll_down" => vec!["mousemove", &xs, &ys, "click", "--repeat", "3", "5"],
+        "move" => vec!["mousemove", &xs, &ys],
         other => return Err(format!("unknown mouse action: {}", other)),
-    }
+    };
 
     let status = Command::new("xdotool")
         .env("DISPLAY", &display)
@@ -477,6 +842,10 @@ fn control_mouse(action: &str, nx: f64, ny: f64) -> Result<(), String> {
         return Err(format!("xdotool mouse exited with {}", status));
     }
     Ok(())
+}
+
+fn control_mouse(state: &AppState, action: &str, nx: f64, ny: f64) -> Result<(), String> {
+    control_mouse_ext(state, action, nx, ny, 0, 0)
 }
 
 fn wake_and_unlock(password: Option<&str>, unlock_session: bool) -> Result<(), String> {
@@ -642,6 +1011,338 @@ fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
     }
 
     Err("neither wl-copy nor xclip succeeded".to_string())
+}
+
+fn extract_otp_code(app: &str, title: &str, text: &str) -> Option<String> {
+    let combined = format!("{} {} {}", app, title, text);
+    let lower = combined.to_ascii_lowercase();
+    let has_otp_hint = [
+        "otp",
+        "code",
+        "verif",
+        "2fa",
+        "two-factor",
+        "passcode",
+        "pin",
+        "token",
+        "auth",
+        "confirm",
+        "security",
+        "one-time",
+        "one time",
+        "login",
+        "sign-in",
+        "sign in",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if !has_otp_hint {
+        return None;
+    }
+
+    let search = format!("{} {}", title, text);
+    for raw_tok in search.split_whitespace() {
+        let trimmed = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Support 3-3 or 4-4 hyphenated codes like 123-456
+        let digits_only: String = if trimmed.contains('-') && trimmed.chars().all(|c| c.is_ascii_digit() || c == '-') {
+            trimmed.replace('-', "")
+        } else if trimmed.chars().all(|c| c.is_ascii_digit()) {
+            trimmed.to_string()
+        } else {
+            continue;
+        };
+        if (4..=8).contains(&digits_only.len()) {
+            return Some(digits_only);
+        }
+    }
+    None
+}
+
+fn send_notification_with_app(app_name: &str, title: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .arg("--app-name")
+        .arg(if app_name.is_empty() { "Smart Agent" } else { app_name })
+        .arg(title)
+        .arg(body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn list_mpris_players() -> Vec<String> {
+    let Ok(out) = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.ListNames",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut players = Vec::new();
+    for part in s.split('\'') {
+        if part.starts_with("org.mpris.MediaPlayer2.") {
+            players.push(part.to_string());
+        }
+    }
+    players
+}
+
+fn mpris_get_prop(player: &str, prop: &str) -> String {
+    let Ok(out) = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            player,
+            "--object-path",
+            "/org/mpris/MediaPlayer2",
+            "--method",
+            "org.freedesktop.DBus.Properties.Get",
+            "org.mpris.MediaPlayer2.Player",
+            prop,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn extract_mpris_field(metadata: &str, key: &str) -> String {
+    let needle = format!("'{}':", key);
+    let Some(pos) = metadata.find(&needle) else {
+        return String::new();
+    };
+    let rest = &metadata[pos + needle.len()..];
+    if let Some(q1) = rest.find('\'') {
+        let after = &rest[q1 + 1..];
+        if let Some(q2) = after.find('\'') {
+            return after[..q2].to_string();
+        }
+    }
+    String::new()
+}
+
+fn mpris_call(player: &str, method: &str) -> Result<(), String> {
+    let full_method = format!("org.mpris.MediaPlayer2.Player.{}", method);
+    let status = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            player,
+            "--object-path",
+            "/org/mpris/MediaPlayer2",
+            "--method",
+            &full_method,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("gdbus failed: {}", e))?;
+    if !status.success() {
+        return Err(format!("gdbus exited with {}", status));
+    }
+    Ok(())
+}
+
+fn mpris_seek(player: &str, offset_us: i64) -> Result<(), String> {
+    let off = offset_us.to_string();
+    let status = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            player,
+            "--object-path",
+            "/org/mpris/MediaPlayer2",
+            "--method",
+            "org.mpris.MediaPlayer2.Player.Seek",
+            &off,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("gdbus seek failed: {}", e))?;
+    if !status.success() {
+        return Err(format!("gdbus seek exited with {}", status));
+    }
+    Ok(())
+}
+
+fn get_system_volume() -> (i32, bool) {
+    if let Ok(out) = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let muted = s.contains("[MUTED]");
+            for tok in s.split_whitespace() {
+                if let Ok(v) = tok.parse::<f64>() {
+                    let pct = (v * 100.0).round() as i32;
+                    return (pct.clamp(0, 150), muted);
+                }
+            }
+        }
+    }
+    (50, false)
+}
+
+fn get_media_status_json() -> serde_json::Value {
+    let players = list_mpris_players();
+    let mut chosen: Option<(String, String)> = None;
+    for p in &players {
+        let st = mpris_get_prop(p, "PlaybackStatus");
+        let clean_st = st
+            .trim_start_matches("(<'")
+            .trim_end_matches("'>,)")
+            .trim_matches(|c| c == '(' || c == ')' || c == '<' || c == '>' || c == '\'' || c == ',')
+            .to_string();
+        if clean_st == "Playing" {
+            chosen = Some((p.clone(), clean_st));
+            break;
+        }
+        if chosen.is_none() {
+            chosen = Some((p.clone(), clean_st));
+        }
+    }
+
+    let (player, status, title, artist) = if let Some((p, st)) = chosen {
+        let meta = mpris_get_prop(&p, "Metadata");
+        let title = extract_mpris_field(&meta, "xesam:title");
+        let artist = extract_mpris_field(&meta, "xesam:artist");
+        (p, st, title, artist)
+    } else {
+        (String::new(), "Stopped".to_string(), String::new(), String::new())
+    };
+    let (volume, muted) = get_system_volume();
+    serde_json::json!({
+        "ok": true,
+        "player": player,
+        "status": status,
+        "title": title,
+        "artist": artist,
+        "volume": volume,
+        "muted": muted,
+    })
+}
+
+fn handle_media_action(state: &AppState, action: &str, value: Option<f64>) -> Result<serde_json::Value, String> {
+    let players = list_mpris_players();
+    let target_player = players
+        .iter()
+        .find(|p| mpris_get_prop(p, "PlaybackStatus").contains("Playing"))
+        .or_else(|| players.first())
+        .cloned();
+
+    match action {
+        "play_pause" => {
+            if let Some(p) = &target_player {
+                mpris_call(p, "PlayPause")?;
+            }
+        }
+        "next" => {
+            if let Some(p) = &target_player {
+                mpris_call(p, "Next")?;
+            }
+        }
+        "prev" => {
+            if let Some(p) = &target_player {
+                mpris_call(p, "Previous")?;
+            }
+        }
+        "seek_back" => {
+            if let Some(p) = &target_player {
+                mpris_seek(p, -10_000_000)?;
+            }
+        }
+        "seek_fwd" => {
+            if let Some(p) = &target_player {
+                mpris_seek(p, 10_000_000)?;
+            }
+        }
+        "vol_up" => {
+            let _ = Command::new("wpctl")
+                .args(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"])
+                .status();
+        }
+        "vol_down" => {
+            let _ = Command::new("wpctl")
+                .args(["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
+                .status();
+        }
+        "vol_set" => {
+            let pct = value.unwrap_or(50.0).clamp(0.0, 100.0) / 100.0;
+            let arg = format!("{:.2}", pct);
+            let _ = Command::new("wpctl")
+                .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &arg])
+                .status();
+        }
+        "mute" => {
+            let _ = Command::new("wpctl")
+                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+                .status();
+        }
+        "call_ringing" => {
+            let mut paused_any = false;
+            for p in &players {
+                if mpris_get_prop(p, "PlaybackStatus").contains("Playing") {
+                    if mpris_call(p, "Pause").is_ok() {
+                        paused_any = true;
+                    }
+                }
+            }
+            if paused_any {
+                *state.media_paused_by_call.lock().unwrap() = true;
+                println!("[{}] MEDIA auto-paused (phone call)", timestamp());
+            }
+        }
+        "call_ended" => {
+            let should_resume = {
+                let mut flag = state.media_paused_by_call.lock().unwrap();
+                let cur = *flag;
+                *flag = false;
+                cur
+            };
+            if should_resume {
+                if let Some(p) = &target_player {
+                    let _ = mpris_call(p, "Play");
+                    println!("[{}] MEDIA auto-resumed (call ended)", timestamp());
+                }
+            }
+        }
+        "status" => {}
+        other => return Err(format!("unknown media action: {}", other)),
+    }
+
+    Ok(get_media_status_json())
 }
 
 fn send_notification(title: &str, body: &str) {
@@ -961,6 +1662,188 @@ fn handle_upload(
     write_http_response(stream, "200 OK", &resp);
 }
 
+fn query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = path.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn write_sse_event(stream: &mut TcpStream, event: &str, data: &str) -> std::io::Result<()> {
+    let payload = format!("event: {}\ndata: {}\n\n", event, data);
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()
+}
+
+fn handle_sse_events(mut stream: TcpStream, state: Arc<AppState>, path: &str) {
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    if stream.write_all(headers.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let mut last_clip_seq: u64 = query_param(path, "clip_seq")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    {
+        let mut watch = state.watch.lock().unwrap();
+        if let Some(v) = query_param(path, "screen") {
+            watch.screen = v == "1" || v == "true";
+        }
+        if let Some(w) = query_param(path, "screen_w").and_then(|v| v.parse::<u32>().ok()) {
+            watch.screen_w = w.clamp(320, 1280);
+        }
+        if let Some(v) = query_param(path, "terminal") {
+            watch.terminal = v == "1" || v == "true";
+        }
+        if let Some(src) = query_param(path, "term_source") {
+            if !src.is_empty() {
+                watch.term_source = src.to_string();
+            }
+        }
+    }
+
+    let mut last_inbox_ids: Vec<u64> = Vec::new();
+    let mut last_term_output = String::new();
+    let mut last_term_source = String::new();
+    let mut last_screen_hash: u64 = 0;
+    let mut last_term_check = Instant::now() - Duration::from_secs(1);
+    let mut last_screen_check = Instant::now() - Duration::from_secs(1);
+    let mut last_keepalive = Instant::now();
+    let mut seen_bus_seq = state.events.current_seq();
+
+    loop {
+        // 1. Clipboard push
+        let clip_payload = {
+            let clip = state.clipboard.lock().unwrap();
+            if clip.seq > last_clip_seq && !clip.text.is_empty() {
+                last_clip_seq = clip.seq;
+                if clip.origin != "phone" {
+                    Some(
+                        serde_json::json!({
+                            "seq": clip.seq,
+                            "origin": clip.origin,
+                            "text": clip.text,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(data) = clip_payload {
+            if write_sse_event(&mut stream, "clipboard", &data).is_err() {
+                break;
+            }
+            last_keepalive = Instant::now();
+        }
+
+        // 2. Inbox push (PC -> Phone)
+        let inbox_payload = {
+            let inbox = state.inbox.lock().unwrap();
+            if inbox.is_empty() {
+                last_inbox_ids.clear();
+                None
+            } else {
+                let ids: Vec<u64> = inbox.iter().map(|it| it.id).collect();
+                if ids != last_inbox_ids {
+                    last_inbox_ids = ids;
+                    Some(serde_json::json!({ "items": *inbox }).to_string())
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(data) = inbox_payload {
+            if write_sse_event(&mut stream, "inbox", &data).is_err() {
+                break;
+            }
+            last_keepalive = Instant::now();
+        }
+
+        // 3. Watch state for terminal & screen diff streaming
+        let (watch_screen, screen_w, watch_term, term_source) = {
+            let w = state.watch.lock().unwrap();
+            (w.screen, w.screen_w, w.terminal, w.term_source.clone())
+        };
+
+        if !watch_term {
+            last_term_output.clear();
+        } else if last_term_check.elapsed() >= Duration::from_millis(140) {
+            last_term_check = Instant::now();
+            if let Ok((session, output)) = capture_terminal(&term_source) {
+                if output != last_term_output || term_source != last_term_source {
+                    last_term_output = output.clone();
+                    last_term_source = term_source;
+                    let data = serde_json::json!({
+                        "session": session,
+                        "output": output,
+                    })
+                    .to_string();
+                    if write_sse_event(&mut stream, "terminal", &data).is_err() {
+                        break;
+                    }
+                    last_keepalive = Instant::now();
+                }
+            }
+        }
+
+        if !watch_screen {
+            last_screen_hash = 0;
+        } else if last_screen_check.elapsed() >= Duration::from_millis(240) {
+            last_screen_check = Instant::now();
+            if let Ok((jpeg, w, h)) = capture_screen_jpeg(screen_w) {
+                let mut hasher = DefaultHasher::new();
+                jpeg.hash(&mut hasher);
+                let hash = hasher.finish();
+                if hash != last_screen_hash {
+                    last_screen_hash = hash;
+                    let data = serde_json::json!({
+                        "w": w,
+                        "h": h,
+                        "jpeg_b64": b64_encode(&jpeg),
+                    })
+                    .to_string();
+                    if write_sse_event(&mut stream, "screen", &data).is_err() {
+                        break;
+                    }
+                    last_keepalive = Instant::now();
+                }
+            }
+        }
+
+        if last_keepalive.elapsed() >= Duration::from_secs(15) {
+            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                break;
+            }
+            last_keepalive = Instant::now();
+        }
+
+        let wait_dur = if watch_term || watch_screen {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_secs(5)
+        };
+        let next_seq = state.events.wait_timeout(seen_bus_seq, wait_dur);
+        if next_seq != seen_bus_seq {
+            seen_bus_seq = next_seq;
+            // Force immediate check of terminal/screen when woken by input/watch change.
+            last_term_check = Instant::now() - Duration::from_secs(1);
+            last_screen_check = Instant::now() - Duration::from_secs(1);
+        }
+    }
+}
+
 fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1034,6 +1917,41 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         };
         let body = serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"ok":true}"#.to_string());
         write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/events") {
+        handle_sse_events(stream, state, path);
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/events/watch") {
+        let capped = (content_length as usize).min(4096);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            let _ = reader.read_exact(&mut buf);
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        {
+            let mut watch = state.watch.lock().unwrap();
+            if let Some(v) = val.get("screen").and_then(|x| x.as_bool()) {
+                watch.screen = v;
+            }
+            if let Some(w) = val.get("screen_w").and_then(|x| x.as_u64()) {
+                watch.screen_w = (w as u32).clamp(320, 1280);
+            }
+            if let Some(v) = val.get("terminal").and_then(|x| x.as_bool()) {
+                watch.terminal = v;
+            }
+            if let Some(src) = val.get("term_source").and_then(|x| x.as_str()) {
+                if !src.is_empty() {
+                    watch.term_source = src.to_string();
+                }
+            }
+        }
+        state.events.notify();
+        write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#);
         return;
     }
 
@@ -1219,6 +2137,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
             path: file_path,
         };
         state.inbox.lock().unwrap().push(item);
+        state.events.notify();
         println!(
             "[{}] PUSH (pc -> phone) #{} {} ({})",
             timestamp(),
@@ -1234,6 +2153,16 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         })
         .to_string();
         write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/screen/h264") {
+        handle_screen_h264_stream(stream, state, path);
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/screen/stream") {
+        handle_screen_mjpeg_stream(stream, state, path);
         return;
     }
 
@@ -1264,8 +2193,13 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("click");
         let nx = val.get("nx").and_then(|v| v.as_f64()).unwrap_or(0.5);
         let ny = val.get("ny").and_then(|v| v.as_f64()).unwrap_or(0.5);
-        match control_mouse(action, nx, ny) {
-            Ok(()) => write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#),
+        let dx = val.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let dy = val.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        match control_mouse_ext(&state, action, nx, ny, dx, dy) {
+            Ok(()) => {
+                state.events.notify();
+                write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#);
+            }
             Err(e) => {
                 let body = serde_json::json!({"ok": false, "error": e}).to_string();
                 write_http_response(&mut stream, "500 Internal Server Error", &body);
@@ -1332,7 +2266,10 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         let key = val.get("key").and_then(|v| v.as_str());
         let text = val.get("text").and_then(|v| v.as_str());
         match send_terminal_input(key, text) {
-            Ok(()) => write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#),
+            Ok(()) => {
+                state.events.notify();
+                write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#);
+            }
             Err(e) => {
                 let body = serde_json::json!({"ok": false, "error": e}).to_string();
                 write_http_response(&mut stream, "500 Internal Server Error", &body);
@@ -1356,7 +2293,10 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         let text = val.get("text").and_then(|v| v.as_str());
         let key = val.get("key").and_then(|v| v.as_str());
         match type_on_pc(text, key) {
-            Ok(()) => write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#),
+            Ok(()) => {
+                state.events.notify();
+                write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#);
+            }
             Err(e) => {
                 let msg = serde_json::json!({"ok": false, "error": e}).to_string();
                 write_http_response(&mut stream, "500 Internal Server Error", &msg);
@@ -1423,6 +2363,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
                 clip.text = text.clone();
                 clip.seq = clip.seq.saturating_add(1);
                 clip.origin = "phone".to_string();
+                state.events.notify();
             }
             clip.seq
         };
@@ -1435,6 +2376,83 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         let resp = serde_json::json!({
             "ok": true,
             "seq": seq,
+        })
+        .to_string();
+        write_http_response(&mut stream, "200 OK", &resp);
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/media") {
+        let body = get_media_status_json().to_string();
+        write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/media") {
+        let capped = (content_length as usize).min(4096);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            let _ = reader.read_exact(&mut buf);
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+        let value = val.get("value").and_then(|v| v.as_f64());
+        match handle_media_action(&state, action, value) {
+            Ok(resp) => write_http_response(&mut stream, "200 OK", &resp.to_string()),
+            Err(e) => {
+                let msg = serde_json::json!({"ok": false, "error": e}).to_string();
+                write_http_response(&mut stream, "400 Bad Request", &msg);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/notify") {
+        let capped = (content_length as usize).min(16 * 1024);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            let _ = reader.read_exact(&mut buf);
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        let app = val.get("app").and_then(|v| v.as_str()).unwrap_or("Phone");
+        let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
+
+        if title.is_empty() && text.is_empty() {
+            write_http_response(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"empty notification"}"#);
+            return;
+        }
+
+        let otp = extract_otp_code(app, title, text);
+        if let Some(ref code) = otp {
+            let _ = copy_to_clipboard(code);
+            {
+                let mut clip = state.clipboard.lock().unwrap();
+                clip.text = code.clone();
+                clip.seq = clip.seq.saturating_add(1);
+                clip.origin = "phone".to_string();
+            }
+            state.events.notify();
+            println!("[{}] OTP COPIED ({}): {}", timestamp(), app, code);
+            if !state.config.no_notify {
+                send_notification_with_app(
+                    "Smart Agent OTP",
+                    &format!("OTP Copied: {}", code),
+                    &format!("{}: {}", app, if title.is_empty() { text } else { title }),
+                );
+            }
+        } else {
+            println!("[{}] NOTIFY [{}] {}: {}", timestamp(), app, title, text);
+            if !state.config.no_notify {
+                send_notification_with_app(app, if title.is_empty() { app } else { title }, text);
+            }
+        }
+
+        let resp = serde_json::json!({
+            "ok": true,
+            "otp": otp,
         })
         .to_string();
         write_http_response(&mut stream, "200 OK", &resp);
@@ -1819,7 +2837,7 @@ mod bluetooth {
                                             let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("click");
                                             let nx = val.get("nx").and_then(|v| v.as_f64()).unwrap_or(0.5);
                                             let ny = val.get("ny").and_then(|v| v.as_f64()).unwrap_or(0.5);
-                                            match control_mouse(action, nx, ny) {
+                                            match control_mouse(&state_clone, action, nx, ny) {
                                                 Ok(()) => serde_json::json!({"ok": true}),
                                                 Err(e) => serde_json::json!({"ok": false, "error": e}),
                                             }
@@ -2029,6 +3047,15 @@ fn main() {
         inbox: Mutex::new(Vec::new()),
         next_inbox_id: Mutex::new(1),
         bio_sessions: Mutex::new(HashMap::new()),
+        events: EventBus::new(),
+        watch: Mutex::new(WatchState {
+            screen: false,
+            screen_w: 840,
+            terminal: false,
+            term_source: "tmux".to_string(),
+        }),
+        display_geom: Mutex::new((0, 0, Instant::now() - Duration::from_secs(60))),
+        media_paused_by_call: Mutex::new(false),
         config,
     });
 

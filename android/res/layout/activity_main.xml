@@ -11,31 +11,182 @@
         android:layout_height="0dp"
         android:layout_weight="1">
 
-        <!-- 1. HOME / INDEX HUB (Clean Centered Branding) -->
+        <!-- 1. HOME / INDEX HUB (Media Remote on Top + Centered Branding) -->
         <LinearLayout
             android:id="@+id/view_home"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:orientation="vertical"
-            android:gravity="center"
-            android:padding="28dp">
+            android:gravity="top|center_horizontal"
+            android:padding="18dp">
 
-            <TextView
-                android:layout_width="wrap_content"
+            <!-- PC Media & Volume Remote Card -->
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Smart Agent"
-                android:textColor="@color/text_primary"
-                android:textSize="28sp"
-                android:textStyle="bold" />
+                android:orientation="vertical"
+                android:background="@drawable/card_bg"
+                android:padding="16dp">
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="powered by librarianist"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp"
-                android:letterSpacing="0.06" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="PC MEDIA &amp; VOLUME"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:letterSpacing="0.08" />
+
+                <TextView
+                    android:id="@+id/media_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="No active media player"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold"
+                    android:maxLines="1"
+                    android:ellipsize="end" />
+
+                <TextView
+                    android:id="@+id/media_artist"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="Tap Play or open media on PC"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:maxLines="1"
+                    android:ellipsize="end" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal"
+                    android:gravity="center">
+
+                    <Button
+                        android:id="@+id/btn_media_seek_back"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:text="-10s"
+                        android:textAllCaps="false"
+                        android:textSize="12sp"
+                        android:textColor="@color/text_primary"
+                        android:background="@drawable/btn_secondary" />
+
+                    <Button
+                        android:id="@+id/btn_media_prev"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:layout_marginStart="6dp"
+                        android:text="⏮"
+                        android:textSize="14sp"
+                        android:textColor="@color/text_primary"
+                        android:background="@drawable/btn_secondary" />
+
+                    <Button
+                        android:id="@+id/btn_media_play"
+                        android:layout_width="0dp"
+                        android:layout_height="40dp"
+                        android:layout_weight="1.3"
+                        android:layout_marginStart="6dp"
+                        android:text="⏯"
+                        android:textSize="16sp"
+                        android:textColor="#FFFFFF"
+                        android:background="@drawable/btn_primary" />
+
+                    <Button
+                        android:id="@+id/btn_media_next"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:layout_marginStart="6dp"
+                        android:text="⏭"
+                        android:textSize="14sp"
+                        android:textColor="@color/text_primary"
+                        android:background="@drawable/btn_secondary" />
+
+                    <Button
+                        android:id="@+id/btn_media_seek_fwd"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:layout_marginStart="6dp"
+                        android:text="+10s"
+                        android:textAllCaps="false"
+                        android:textSize="12sp"
+                        android:textColor="@color/text_primary"
+                        android:background="@drawable/btn_secondary" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <Button
+                        android:id="@+id/btn_media_mute"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:text="🔊"
+                        android:textSize="14sp"
+                        android:textColor="@color/text_primary"
+                        android:background="@drawable/btn_secondary"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp" />
+
+                    <SeekBar
+                        android:id="@+id/seek_media_vol"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:layout_marginStart="8dp"
+                        android:layout_marginEnd="8dp"
+                        android:max="100"
+                        android:progress="50" />
+
+                    <TextView
+                        android:id="@+id/media_vol_label"
+                        android:layout_width="40dp"
+                        android:layout_height="wrap_content"
+                        android:gravity="end"
+                        android:text="50%"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:gravity="center">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Smart Agent"
+                    android:textColor="@color/text_primary"
+                    android:textSize="28sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="powered by librarianist"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:letterSpacing="0.06" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- 1.5 UNLOCK PC VIEW (Bio-Unlock Fingerprint) -->
@@ -383,13 +534,25 @@
                                 android:fillViewport="true"
                                 android:nestedScrollingEnabled="true">
 
-                                <ImageView
-                                    android:id="@+id/pc_screen_view"
+                                <FrameLayout
+                                    android:id="@+id/pc_screen_container"
                                     android:layout_width="match_parent"
-                                    android:layout_height="210dp"
-                                    android:scaleType="fitCenter"
-                                    android:adjustViewBounds="true"
-                                    android:contentDescription="Live PC Screen" />
+                                    android:layout_height="210dp">
+
+                                    <ImageView
+                                        android:id="@+id/pc_screen_view"
+                                        android:layout_width="match_parent"
+                                        android:layout_height="match_parent"
+                                        android:scaleType="fitCenter"
+                                        android:adjustViewBounds="true"
+                                        android:contentDescription="Live PC Screen" />
+
+                                    <SurfaceView
+                                        android:id="@+id/pc_h264_surface"
+                                        android:layout_width="match_parent"
+                                        android:layout_height="match_parent"
+                                        android:visibility="gone" />
+                                </FrameLayout>
                             </HorizontalScrollView>
                         </ScrollView>
 
@@ -410,6 +573,18 @@
                                 android:textSize="11sp"
                                 android:textColor="#FFFFFF"
                                 android:background="@drawable/btn_primary" />
+
+                            <Button
+                                android:id="@+id/btn_pc_trackpad"
+                                android:layout_width="0dp"
+                                android:layout_height="34dp"
+                                android:layout_weight="1.15"
+                                android:layout_marginStart="5dp"
+                                android:text="Trackpad"
+                                android:textAllCaps="false"
+                                android:textSize="11sp"
+                                android:textColor="@color/text_primary"
+                                android:background="@drawable/btn_secondary" />
 
                             <Button
                                 android:id="@+id/btn_pc_rclick"
@@ -770,6 +945,39 @@
                         android:textSize="11sp"
                         android:maxLines="2"
                         android:ellipsize="end" />
+
+                    <Button
+                        android:id="@+id/btn_notif_sync"
+                        android:layout_width="match_parent"
+                        android:layout_height="42dp"
+                        android:layout_marginTop="10dp"
+                        android:text="Notification &amp; OTP Sync: ON"
+                        android:textAllCaps="false"
+                        android:textSize="13sp"
+                        android:textColor="#FFFFFF"
+                        android:background="@drawable/btn_primary" />
+
+                    <Button
+                        android:id="@+id/btn_notif_access"
+                        android:layout_width="match_parent"
+                        android:layout_height="38dp"
+                        android:layout_marginTop="6dp"
+                        android:text="Grant Notification Access"
+                        android:textAllCaps="false"
+                        android:textSize="12sp"
+                        android:textColor="@color/accent_blue"
+                        android:background="@drawable/btn_secondary" />
+
+                    <Button
+                        android:id="@+id/btn_call_autopause"
+                        android:layout_width="match_parent"
+                        android:layout_height="42dp"
+                        android:layout_marginTop="8dp"
+                        android:text="Auto-Pause PC Media on Call: ON"
+                        android:textAllCaps="false"
+                        android:textSize="13sp"
+                        android:textColor="#FFFFFF"
+                        android:background="@drawable/btn_primary" />
                 </LinearLayout>
 
                 <!-- GROUP 2: CONNECTION & PAIRING (Collapsible Dropdown) -->

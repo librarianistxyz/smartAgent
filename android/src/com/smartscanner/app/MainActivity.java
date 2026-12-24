@@ -9,11 +9,14 @@ import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -27,6 +30,8 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.hardware.biometrics.BiometricPrompt;
 import android.hardware.fingerprint.FingerprintManager;
@@ -56,8 +61,14 @@ import android.os.ParcelFileDescriptor;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
+import android.telephony.TelephonyManager;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.view.GestureDetector;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.util.Base64;
 import android.util.Size;
 import android.view.Gravity;
@@ -77,13 +88,16 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -127,6 +141,8 @@ public class MainActivity extends Activity implements SensorEventListener {
     private static final String DEFAULT_TAILSCALE_HOST = "100.81.150.86:8787";
     private static final String KEY_BT_MAC = "bt_mac";
     private static final String KEY_CLIP_SYNC = "clip_sync_enabled";
+    private static final String KEY_NOTIF_SYNC = "notif_sync_enabled";
+    private static final String KEY_CALL_AUTOPAUSE = "call_autopause_enabled";
     private static final int BIO_TCP_PORT = 29422;
     private static final int BIO_UDP_PORT = 29423;
     private static final int BIO_RFCOMM_CH = 22;
@@ -181,6 +197,21 @@ public class MainActivity extends Activity implements SensorEventListener {
     private LinearLayout uploadPreviewList;
     private Button btnClipSync;
     private TextView clipSyncPreview;
+    private Button btnNotifSync;
+    private Button btnNotifAccess;
+    private Button btnCallAutoPause;
+    private TextView mediaTitle;
+    private TextView mediaArtist;
+    private TextView mediaVolLabel;
+    private SeekBar seekMediaVol;
+    private Button btnMediaPlay;
+    private Button btnMediaMute;
+    private volatile boolean notifSyncEnabled = true;
+    private volatile boolean callAutoPauseEnabled = true;
+    private volatile boolean inPhoneCall = false;
+    private volatile boolean updatingSeekVol = false;
+    private final ExecutorService mediaExecutor = Executors.newSingleThreadExecutor();
+    private BroadcastReceiver phoneStateReceiver;
     private Button btnLiveTyping;
     private View liveTypingPanel;
     private EditText inputLiveTyping;
@@ -198,18 +229,42 @@ public class MainActivity extends Activity implements SensorEventListener {
     private View livePcPanel;
     private ScrollView pcVScroll;
     private HorizontalScrollView pcHScroll;
+    private FrameLayout pcScreenContainer;
     private ImageView pcScreenView;
+    private SurfaceView pcH264Surface;
+    private Button btnPcTrackpad;
     private Button btnPcRClick;
     private Button btnPcZoom;
     private EditText inputPcUnlock;
     private boolean livePcOpen = false;
+    private boolean pcTrackpadMode = false;
     private boolean pcRightClickNext = false;
     private boolean pcZoomed = false;
     private float pcTouchDownX = 0f;
     private float pcTouchDownY = 0f;
+    private float lastTrackpadX = 0f;
+    private float lastTrackpadY = 0f;
+    private float accTrackpadDx = 0f;
+    private float accTrackpadDy = 0f;
+    private float threeFingerStartX = 0f;
+    private float threeFingerStartY = 0f;
+    private boolean threeFingerFired = false;
+    private boolean pcDragging = false;
+    private long lastMoveSendMs = 0L;
+    private long lastScrollSendMs = 0L;
+    private float lastTwoFingerY = 0f;
     private final ExecutorService screenExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService mjpegExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService mouseExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService inboxExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService sseExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean pollingInbox = new AtomicBoolean(false);
+    private final AtomicBoolean sseRunning = new AtomicBoolean(false);
+    private final AtomicBoolean screenStreamRunning = new AtomicBoolean(false);
+    private volatile boolean sseConnected = false;
+    private volatile HttpURLConnection sseConn = null;
+    private volatile HttpURLConnection screenStreamConn = null;
+    private volatile String sseActiveEndpoint = "";
     private boolean connDropdownOpen = false;
     private boolean liveTypingOpen = false;
     private boolean termMirrorOpen = false;
@@ -317,6 +372,19 @@ public class MainActivity extends Activity implements SensorEventListener {
         Button btnResetZoom = findViewById(R.id.btn_reset_zoom);
         btnClipSync = findViewById(R.id.btn_clip_sync);
         clipSyncPreview = findViewById(R.id.clip_sync_preview);
+        btnNotifSync = findViewById(R.id.btn_notif_sync);
+        btnNotifAccess = findViewById(R.id.btn_notif_access);
+        btnCallAutoPause = findViewById(R.id.btn_call_autopause);
+        mediaTitle = findViewById(R.id.media_title);
+        mediaArtist = findViewById(R.id.media_artist);
+        mediaVolLabel = findViewById(R.id.media_vol_label);
+        seekMediaVol = findViewById(R.id.seek_media_vol);
+        btnMediaPlay = findViewById(R.id.btn_media_play);
+        btnMediaMute = findViewById(R.id.btn_media_mute);
+        Button btnMediaPrev = findViewById(R.id.btn_media_prev);
+        Button btnMediaNext = findViewById(R.id.btn_media_next);
+        Button btnMediaSeekBack = findViewById(R.id.btn_media_seek_back);
+        Button btnMediaSeekFwd = findViewById(R.id.btn_media_seek_fwd);
         btnLiveTyping = findViewById(R.id.btn_live_typing);
         liveTypingPanel = findViewById(R.id.live_typing_panel);
         inputLiveTyping = findViewById(R.id.input_live_typing);
@@ -324,7 +392,10 @@ public class MainActivity extends Activity implements SensorEventListener {
         livePcPanel = findViewById(R.id.live_pc_panel);
         pcVScroll = findViewById(R.id.pc_v_scroll);
         pcHScroll = findViewById(R.id.pc_h_scroll);
+        pcScreenContainer = findViewById(R.id.pc_screen_container);
         pcScreenView = findViewById(R.id.pc_screen_view);
+        pcH264Surface = findViewById(R.id.pc_h264_surface);
+        btnPcTrackpad = findViewById(R.id.btn_pc_trackpad);
         btnPcRClick = findViewById(R.id.btn_pc_rclick);
         btnPcZoom = findViewById(R.id.btn_pc_zoom);
         inputPcUnlock = findViewById(R.id.input_pc_unlock);
@@ -431,6 +502,13 @@ public class MainActivity extends Activity implements SensorEventListener {
         });
         btnPcScrollUp.setOnClickListener(v -> sendPcMouse("scroll_up", 0.5f, 0.5f));
         btnPcScrollDown.setOnClickListener(v -> sendPcMouse("scroll_down", 0.5f, 0.5f));
+        btnPcTrackpad.setOnClickListener(v -> {
+            pcTrackpadMode = !pcTrackpadMode;
+            btnPcTrackpad.setBackgroundResource(pcTrackpadMode ? R.drawable.btn_primary : R.drawable.btn_secondary);
+            btnPcTrackpad.setTextColor(pcTrackpadMode ? 0xFFFFFFFF : getColor(R.color.text_primary));
+            btnPcTrackpad.setText(pcTrackpadMode ? "Trackpad ✓" : "Trackpad");
+            vibrateShort();
+        });
         btnPcZoom.setOnClickListener(v -> togglePcZoom());
         btnPcUnlock.setOnClickListener(v -> {
             String pw = inputPcUnlock.getText().toString();
@@ -444,18 +522,15 @@ public class MainActivity extends Activity implements SensorEventListener {
             }
             return false;
         });
-        pcScreenView.setOnTouchListener((v, event) -> {
-            int action = event.getAction() & MotionEvent.ACTION_MASK;
-            if (action == MotionEvent.ACTION_DOWN) {
-                pcTouchDownX = event.getX();
-                pcTouchDownY = event.getY();
-            } else if (action == MotionEvent.ACTION_UP) {
-                float dx = Math.abs(event.getX() - pcTouchDownX);
-                float dy = Math.abs(event.getY() - pcTouchDownY);
-                if (dx < 20f && dy < 20f && v.getWidth() > 0 && v.getHeight() > 0) {
-                    float nx = Math.max(0f, Math.min(1f, event.getX() / v.getWidth()));
-                    float ny = Math.max(0f, Math.min(1f, event.getY() / v.getHeight()));
-                    String act = pcRightClickNext ? "rclick" : "click";
+        final GestureDetector pcGestureDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (pcScreenContainer.getWidth() > 0 && pcScreenContainer.getHeight() > 0) {
+                    float nx = Math.max(0f, Math.min(1f, e.getX() / pcScreenContainer.getWidth()));
+                    float ny = Math.max(0f, Math.min(1f, e.getY() / pcScreenContainer.getHeight()));
+                    String act = pcTrackpadMode
+                            ? (pcRightClickNext ? "rclick_cur" : "click_cur")
+                            : (pcRightClickNext ? "rclick" : "click");
                     if (pcRightClickNext) {
                         pcRightClickNext = false;
                         btnPcRClick.setBackgroundResource(R.drawable.btn_secondary);
@@ -463,6 +538,136 @@ public class MainActivity extends Activity implements SensorEventListener {
                     }
                     vibrateShort();
                     sendPcMouse(act, nx, ny);
+                }
+                return true;
+            }
+
+            @Override
+            public boolean onDoubleTap(MotionEvent e) {
+                if (pcScreenContainer.getWidth() > 0 && pcScreenContainer.getHeight() > 0) {
+                    float nx = Math.max(0f, Math.min(1f, e.getX() / pcScreenContainer.getWidth()));
+                    float ny = Math.max(0f, Math.min(1f, e.getY() / pcScreenContainer.getHeight()));
+                    vibrateShort();
+                    sendPcMouse(pcTrackpadMode ? "dclick_cur" : "dclick", nx, ny);
+                }
+                return true;
+            }
+
+            @Override
+            public void onLongPress(MotionEvent e) {
+                if (!pcDragging && pcScreenContainer.getWidth() > 0 && pcScreenContainer.getHeight() > 0) {
+                    float nx = Math.max(0f, Math.min(1f, e.getX() / pcScreenContainer.getWidth()));
+                    float ny = Math.max(0f, Math.min(1f, e.getY() / pcScreenContainer.getHeight()));
+                    vibrateShort();
+                    sendPcMouse(pcTrackpadMode ? "rclick_cur" : "rclick", nx, ny);
+                }
+            }
+        });
+        pcScreenContainer.setOnTouchListener((v, event) -> {
+            pcGestureDetector.onTouchEvent(event);
+            int action = event.getAction() & MotionEvent.ACTION_MASK;
+            int pointers = event.getPointerCount();
+            if (pointers >= 3) {
+                if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                    threeFingerStartX = (event.getX(0) + event.getX(1) + event.getX(2)) / 3f;
+                    threeFingerStartY = (event.getY(0) + event.getY(1) + event.getY(2)) / 3f;
+                    threeFingerFired = false;
+                } else if (action == MotionEvent.ACTION_MOVE && !threeFingerFired) {
+                    float curX = (event.getX(0) + event.getX(1) + event.getX(2)) / 3f;
+                    float curY = (event.getY(0) + event.getY(1) + event.getY(2)) / 3f;
+                    float dx = curX - threeFingerStartX;
+                    float dy = curY - threeFingerStartY;
+                    if (Math.abs(dx) > 90f || Math.abs(dy) > 90f) {
+                        threeFingerFired = true;
+                        vibrateShort();
+                        if (Math.abs(dx) > Math.abs(dy)) {
+                            sendPcMouse(dx > 0 ? "alt_tab" : "alt_shift_tab", 0.5f, 0.5f);
+                        } else {
+                            sendPcMouse(dy < 0 ? "ws_next" : "ws_prev", 0.5f, 0.5f);
+                        }
+                    }
+                }
+                return true;
+            }
+            if (pointers == 2) {
+                if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                    lastTwoFingerY = (event.getY(0) + event.getY(1)) * 0.5f;
+                    if (pcDragging) {
+                        pcDragging = false;
+                        sendPcMouse("up", Math.max(0f, Math.min(1f, event.getX() / Math.max(1, v.getWidth()))),
+                                Math.max(0f, Math.min(1f, event.getY() / Math.max(1, v.getHeight()))));
+                    }
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    float curY = (event.getY(0) + event.getY(1)) * 0.5f;
+                    float dy = curY - lastTwoFingerY;
+                    long now = System.currentTimeMillis();
+                    if (Math.abs(dy) >= 24f && (now - lastScrollSendMs) >= 70L) {
+                        lastTwoFingerY = curY;
+                        lastScrollSendMs = now;
+                        float nx = Math.max(0f, Math.min(1f, event.getX(0) / Math.max(1, v.getWidth())));
+                        float ny = Math.max(0f, Math.min(1f, event.getY(0) / Math.max(1, v.getHeight())));
+                        String act = pcTrackpadMode
+                                ? (dy > 0 ? "scroll_up_cur" : "scroll_down_cur")
+                                : (dy > 0 ? "scroll_up" : "scroll_down");
+                        sendPcMouse(act, nx, ny);
+                    }
+                }
+                return true;
+            }
+            if (pcTrackpadMode) {
+                if (action == MotionEvent.ACTION_DOWN) {
+                    lastTrackpadX = event.getX();
+                    lastTrackpadY = event.getY();
+                    accTrackpadDx = 0f;
+                    accTrackpadDy = 0f;
+                    pcDragging = false;
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    float dx = (event.getX() - lastTrackpadX) * 1.65f;
+                    float dy = (event.getY() - lastTrackpadY) * 1.65f;
+                    lastTrackpadX = event.getX();
+                    lastTrackpadY = event.getY();
+                    accTrackpadDx += dx;
+                    accTrackpadDy += dy;
+                    long now = System.currentTimeMillis();
+                    if ((Math.abs(accTrackpadDx) >= 2f || Math.abs(accTrackpadDy) >= 2f) && (now - lastMoveSendMs) >= 25L) {
+                        int sendDx = Math.round(accTrackpadDx);
+                        int sendDy = Math.round(accTrackpadDy);
+                        accTrackpadDx -= sendDx;
+                        accTrackpadDy -= sendDy;
+                        lastMoveSendMs = now;
+                        if (sendDx != 0 || sendDy != 0) {
+                            sendPcMouseDelta(sendDx, sendDy);
+                        }
+                    }
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_DOWN) {
+                pcTouchDownX = event.getX();
+                pcTouchDownY = event.getY();
+                pcDragging = false;
+            } else if (action == MotionEvent.ACTION_MOVE && v.getWidth() > 0 && v.getHeight() > 0) {
+                float dx = Math.abs(event.getX() - pcTouchDownX);
+                float dy = Math.abs(event.getY() - pcTouchDownY);
+                float nx = Math.max(0f, Math.min(1f, event.getX() / v.getWidth()));
+                float ny = Math.max(0f, Math.min(1f, event.getY() / v.getHeight()));
+                if (!pcDragging && (dx > 20f || dy > 20f)) {
+                    pcDragging = true;
+                    lastMoveSendMs = System.currentTimeMillis();
+                    sendPcMouse("down", nx, ny);
+                } else if (pcDragging) {
+                    long now = System.currentTimeMillis();
+                    if ((now - lastMoveSendMs) >= 33L) {
+                        lastMoveSendMs = now;
+                        sendPcMouse("move", nx, ny);
+                    }
+                }
+            } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && pcDragging) {
+                pcDragging = false;
+                if (v.getWidth() > 0 && v.getHeight() > 0) {
+                    float nx = Math.max(0f, Math.min(1f, event.getX() / v.getWidth()));
+                    float ny = Math.max(0f, Math.min(1f, event.getY() / v.getHeight()));
+                    sendPcMouse("up", nx, ny);
                 }
             }
             return true;
@@ -535,6 +740,49 @@ public class MainActivity extends Activity implements SensorEventListener {
 
         clipSyncEnabled = prefs.getBoolean(KEY_CLIP_SYNC, true);
         updateClipSyncButton();
+        notifSyncEnabled = prefs.getBoolean(KEY_NOTIF_SYNC, true);
+        callAutoPauseEnabled = prefs.getBoolean(KEY_CALL_AUTOPAUSE, true);
+        updateNotifSyncButtons();
+        btnNotifSync.setOnClickListener(v -> {
+            notifSyncEnabled = !notifSyncEnabled;
+            prefs.edit().putBoolean(KEY_NOTIF_SYNC, notifSyncEnabled).apply();
+            updateNotifSyncButtons();
+        });
+        btnNotifAccess.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+            } catch (Exception e) {
+                Toast.makeText(this, "Open Settings → Notification Access → Smart Agent", Toast.LENGTH_LONG).show();
+            }
+        });
+        btnCallAutoPause.setOnClickListener(v -> {
+            callAutoPauseEnabled = !callAutoPauseEnabled;
+            prefs.edit().putBoolean(KEY_CALL_AUTOPAUSE, callAutoPauseEnabled).apply();
+            if (callAutoPauseEnabled && checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.READ_PHONE_STATE}, 202);
+            }
+            updateNotifSyncButtons();
+        });
+        btnMediaPlay.setOnClickListener(v -> sendMediaAction("play_pause", null));
+        btnMediaPrev.setOnClickListener(v -> sendMediaAction("prev", null));
+        btnMediaNext.setOnClickListener(v -> sendMediaAction("next", null));
+        btnMediaSeekBack.setOnClickListener(v -> sendMediaAction("seek_back", null));
+        btnMediaSeekFwd.setOnClickListener(v -> sendMediaAction("seek_fwd", null));
+        btnMediaMute.setOnClickListener(v -> sendMediaAction("mute", null));
+        seekMediaVol.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser && !updatingSeekVol) {
+                    mediaVolLabel.setText(progress + "%");
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                sendMediaAction("vol_set", (double) seekBar.getProgress());
+            }
+        });
+        registerPhoneCallReceiver();
         clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (clipboardManager != null) {
             clipboardManager.addPrimaryClipChangedListener(phoneClipListener);
@@ -582,11 +830,15 @@ public class MainActivity extends Activity implements SensorEventListener {
                     String h = transport.getHost();
                     if (h == null || h.isEmpty()) {
                         wifiReachable = false;
+                stopSseStream();
+                stopScreenStream();
                         discoverPcAsync();
                     } else {
                         String ping = NativeScanner.nativePingPc(h, transport.getPort());
                         if (ping == null || ping.startsWith("ERR:") || !ping.contains("smart-scanner")) {
                             wifiReachable = false;
+                stopSseStream();
+                stopScreenStream();
                             discoverPcAsync();
                         }
                     }
@@ -595,25 +847,25 @@ public class MainActivity extends Activity implements SensorEventListener {
         }, 5, 5, TimeUnit.SECONDS);
 
         autoPairScheduler.scheduleWithFixedDelay(() -> {
-            if ((wifiReachable || transport.getBtClient().isConnected()) && clipSyncEnabled && !isFinishing() && !isDestroyed()) {
+            if (!sseConnected && (wifiReachable || transport.getBtClient().isConnected()) && clipSyncEnabled && !isFinishing() && !isDestroyed()) {
                 pollPcClipboard();
             }
         }, 1200, 1200, TimeUnit.MILLISECONDS);
 
         autoPairScheduler.scheduleWithFixedDelay(() -> {
-            if ((wifiReachable || transport.getBtClient().isConnected()) && termMirrorOpen && currentTab == Tab.MORE && !isFinishing() && !isDestroyed()) {
+            if (!sseConnected && (wifiReachable || transport.getBtClient().isConnected()) && termMirrorOpen && currentTab == Tab.MORE && !isFinishing() && !isDestroyed()) {
                 pollTerminalMirror();
             }
         }, 650, 650, TimeUnit.MILLISECONDS);
 
         autoPairScheduler.scheduleWithFixedDelay(() -> {
-            if ((wifiReachable || transport.getBtClient().isConnected()) && livePcOpen && currentTab == Tab.MORE && !isFinishing() && !isDestroyed()) {
+            if (!sseConnected && (wifiReachable || transport.getBtClient().isConnected()) && livePcOpen && currentTab == Tab.MORE && !isFinishing() && !isDestroyed()) {
                 pollPcScreen();
             }
         }, 450, 450, TimeUnit.MILLISECONDS);
 
         autoPairScheduler.scheduleWithFixedDelay(() -> {
-            if (wifiReachable && !isFinishing() && !isDestroyed()) {
+            if (!sseConnected && wifiReachable && !isFinishing() && !isDestroyed()) {
                 pollPcInbox();
             }
         }, 2000, 2000, TimeUnit.MILLISECONDS);
@@ -859,12 +1111,16 @@ public class MainActivity extends Activity implements SensorEventListener {
                 @Override
                 public void onAvailable(Network network) {
                     wifiReachable = false;
+                stopSseStream();
+                stopScreenStream();
                     discoverPcAsync();
                 }
 
                 @Override
                 public void onLost(Network network) {
                     wifiReachable = false;
+                stopSseStream();
+                stopScreenStream();
                     discoverPcAsync();
                 }
             };
@@ -933,6 +1189,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                         wifiReachable = true;
                         transport.setEndpoint(savedLan);
                         refreshStatusBanner();
+                        ensureSseStream();
+                        if (livePcOpen && currentTab == Tab.MORE) startScreenStream();
                         return;
                     }
                 }
@@ -948,6 +1206,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                         wifiReachable = true;
                         transport.setEndpoint(endpoint);
                         prefs.edit().putString(KEY_HOST, endpoint).apply();
+                        ensureSseStream();
+                        if (livePcOpen && currentTab == Tab.MORE) startScreenStream();
                         runOnUiThread(() -> {
                             if (!endpoint.equals(inputHost.getText().toString().trim())) {
                                 inputHost.setText(endpoint);
@@ -968,6 +1228,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                     if (ping != null && !ping.startsWith("ERR:") && ping.contains("smart-scanner")) {
                         wifiReachable = true;
                         transport.setEndpoint(ts);
+                        ensureSseStream();
+                        if (livePcOpen && currentTab == Tab.MORE) startScreenStream();
                         String hostname = "PC";
                         try {
                             org.json.JSONObject obj = new org.json.JSONObject(ping);
@@ -984,6 +1246,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                 }
 
                 wifiReachable = false;
+                stopSseStream();
+                stopScreenStream();
                 if (!transport.getBtClient().isConnected()) {
                     String mac = prefs.getString(KEY_BT_MAC, BIO_PC_MAC);
                     if (mac == null || mac.isEmpty()) mac = BIO_PC_MAC;
@@ -1075,6 +1339,16 @@ public class MainActivity extends Activity implements SensorEventListener {
                 bioCancelSignal.cancel();
             }
             closeBioActive();
+        }
+
+        if (tab == Tab.HOME && wifiReachable) {
+            refreshMediaStatus();
+        }
+
+        if (tab == Tab.MORE && livePcOpen && wifiReachable) {
+            startScreenStream();
+        } else {
+            stopScreenStream();
         }
 
         if (tab == Tab.SCAN) {
@@ -1949,6 +2223,10 @@ public class MainActivity extends Activity implements SensorEventListener {
         }
         discoverPcAsync();
         updateShakeListener();
+        updateNotifSyncButtons();
+        if (currentTab == Tab.HOME && wifiReachable) {
+            refreshMediaStatus();
+        }
     }
 
     @Override
@@ -1956,9 +2234,448 @@ public class MainActivity extends Activity implements SensorEventListener {
         if (sensorManager != null) {
             sensorManager.unregisterListener(this);
         }
+        stopSseStream();
+        stopScreenStream();
         closeCamera();
         stopCameraThread();
         super.onPause();
+    }
+
+    private void ensureSseStream() {
+        if (!wifiReachable || isFinishing() || isDestroyed()) return;
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        String endpoint = host + ":" + port;
+        if (sseRunning.get() && endpoint.equals(sseActiveEndpoint)) {
+            return;
+        }
+        if (sseRunning.get()) {
+            stopSseStream();
+        }
+        sseActiveEndpoint = endpoint;
+        sseRunning.set(true);
+        sseExecutor.execute(() -> {
+            while (sseRunning.get() && wifiReachable && !isFinishing() && !isDestroyed()) {
+                HttpURLConnection conn = null;
+                try {
+                    String h = transport.getHost();
+                    int p = transport.getPort();
+                    if (h == null || h.isEmpty()) break;
+                    String query = "clip_seq=" + lastClipSeq
+                            + "&screen=0"
+                            + "&screen_w=840"
+                            + "&terminal=" + (termMirrorOpen ? "1" : "0")
+                            + "&term_source=" + termSource;
+                    URL url = new URL("http://" + h + ":" + p + "/events?" + query);
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("Accept", "text/event-stream");
+                    conn.setConnectTimeout(2500);
+                    conn.setReadTimeout(30000);
+                    sseConn = conn;
+                    if (conn.getResponseCode() != 200) {
+                        sseConnected = false;
+                        Thread.sleep(1500);
+                        continue;
+                    }
+                    sseConnected = true;
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String eventName = "message";
+                        StringBuilder dataBuf = new StringBuilder();
+                        String line;
+                        while (sseRunning.get() && (line = br.readLine()) != null) {
+                            if (line.isEmpty()) {
+                                if (dataBuf.length() > 0) {
+                                    handleSseEvent(eventName, dataBuf.toString());
+                                    dataBuf.setLength(0);
+                                }
+                                eventName = "message";
+                            } else if (line.startsWith(":")) {
+                                // Keepalive comment
+                            } else if (line.startsWith("event:")) {
+                                eventName = line.substring(6).trim();
+                            } else if (line.startsWith("data:")) {
+                                if (dataBuf.length() > 0) dataBuf.append('\n');
+                                dataBuf.append(line.substring(5).trim());
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    sseConnected = false;
+                    sseConn = null;
+                    if (conn != null) {
+                        try {
+                            conn.disconnect();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                if (sseRunning.get() && wifiReachable && !isFinishing() && !isDestroyed()) {
+                    try {
+                        Thread.sleep(1500);
+                    } catch (InterruptedException ie) {
+                        break;
+                    }
+                }
+            }
+            sseConnected = false;
+            sseRunning.set(false);
+        });
+    }
+
+    private void stopSseStream() {
+        sseRunning.set(false);
+        sseConnected = false;
+        sseActiveEndpoint = "";
+        HttpURLConnection conn = sseConn;
+        sseConn = null;
+        if (conn != null) {
+            new Thread(() -> {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }, "sse-close").start();
+        }
+    }
+
+    private void pushSseWatchState() {
+        String host = transport.getHost();
+        if (!wifiReachable || host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        boolean scr = false;
+        boolean term = termMirrorOpen;
+        String src = termSource;
+        clipExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                org.json.JSONObject body = new org.json.JSONObject();
+                body.put("screen", scr);
+                body.put("screen_w", 840);
+                body.put("terminal", term);
+                body.put("term_source", src);
+                URL url = new URL("http://" + host + ":" + port + "/events/watch");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(2000);
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                }
+                conn.getResponseCode();
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void handleSseEvent(String eventName, String dataJson) {
+        try {
+            org.json.JSONObject obj = new org.json.JSONObject(dataJson);
+            if ("clipboard".equals(eventName)) {
+                long seq = obj.optLong("seq", lastClipSeq);
+                String origin = obj.optString("origin", "pc");
+                if (seq > lastClipSeq) {
+                    lastClipSeq = seq;
+                }
+                if (clipSyncEnabled && !"phone".equals(origin)) {
+                    String text = obj.optString("text", "");
+                    if (!text.isEmpty() && !text.equals(lastSyncedClipText)) {
+                        lastSyncedClipText = text;
+                        runOnUiThread(() -> {
+                            if (clipboardManager != null) {
+                                clipboardManager.setPrimaryClip(ClipData.newPlainText("Smart Agent", text));
+                            }
+                            if (clipSyncPreview != null) {
+                                clipSyncPreview.setText("PC → Phone: " + text);
+                            }
+                        });
+                    }
+                }
+            } else if ("inbox".equals(eventName)) {
+                org.json.JSONArray items = obj.optJSONArray("items");
+                if (items == null || items.length() == 0) return;
+                String host = transport.getHost();
+                if (host == null || host.isEmpty()) return;
+                int port = transport.getPort();
+                if (!pollingInbox.compareAndSet(false, true)) return;
+                inboxExecutor.execute(() -> {
+                    try {
+                        for (int i = 0; i < items.length(); i++) {
+                            org.json.JSONObject it = items.getJSONObject(i);
+                            long id = it.getLong("id");
+                            String fname = it.optString("filename", "file_" + id);
+                            if (downloadInboxFile(host, port, id, fname)) {
+                                ackInboxFile(host, port, id);
+                                vibrateShort();
+                                runOnUiThread(() -> {
+                                    statusDot.setBackgroundResource(R.drawable.status_dot_green);
+                                    statusText.setText("Received from PC: " + fname);
+                                    Toast.makeText(this, "Saved to Downloads/SmartAgent: " + fname, Toast.LENGTH_SHORT).show();
+                                });
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        pollingInbox.set(false);
+                    }
+                });
+            } else if ("terminal".equals(eventName)) {
+                if (!termMirrorOpen) return;
+                String session = obj.optString("session", termSource);
+                String output = obj.optString("output", "");
+                if (!output.equals(lastTermOutput)) {
+                    boolean firstLoad = lastTermOutput.isEmpty();
+                    lastTermOutput = output;
+                    String display = output.isEmpty() ? "(empty terminal)" : output;
+                    runOnUiThread(() -> {
+                        boolean nearBottom = firstLoad || isNearBottom(termScroll);
+                        termSessionLabel.setText("Source: " + session);
+                        termOutput.setText(display);
+                        if (nearBottom) {
+                            termScroll.post(() -> termScroll.fullScroll(View.FOCUS_DOWN));
+                        }
+                    });
+                } else {
+                    runOnUiThread(() -> termSessionLabel.setText("Source: " + session));
+                }
+            } else if ("screen".equals(eventName)) {
+                if (!livePcOpen) return;
+                String b64 = obj.optString("jpeg_b64", "");
+                if (!b64.isEmpty()) {
+                    screenExecutor.execute(() -> {
+                        try {
+                            byte[] raw = Base64.decode(b64, Base64.DEFAULT);
+                            Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                            if (bmp != null) {
+                                runOnUiThread(() -> pcScreenView.setImageBitmap(bmp));
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    });
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startScreenStream() {
+        if (!wifiReachable || !livePcOpen || currentTab != Tab.MORE || isFinishing() || isDestroyed()) return;
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) return;
+        if (!screenStreamRunning.compareAndSet(false, true)) return;
+        mjpegExecutor.execute(() -> {
+            while (screenStreamRunning.get() && wifiReachable && livePcOpen && !isFinishing() && !isDestroyed()) {
+                String h = transport.getHost();
+                int p = transport.getPort();
+                if (h == null || h.isEmpty()) break;
+                runMjpegStreamLoop(h, p);
+                if (screenStreamRunning.get() && wifiReachable && livePcOpen && !isFinishing() && !isDestroyed()) {
+                    try {
+                        Thread.sleep(400);
+                    } catch (InterruptedException ie) {
+                        break;
+                    }
+                }
+            }
+            screenStreamRunning.set(false);
+        });
+    }
+
+    private boolean runH264StreamLoop(String h, int p) {
+        HttpURLConnection conn = null;
+        MediaCodec codec = null;
+        try {
+            URL url = new URL("http://" + h + ":" + p + "/screen/h264?w=1280&fps=30");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(2000);
+            conn.setReadTimeout(6000);
+            screenStreamConn = conn;
+            if (conn.getResponseCode() != 200) {
+                return false;
+            }
+            int vidW = 1280;
+            int vidH = 720;
+            try {
+                String sw = conn.getHeaderField("X-Video-Width");
+                String sh = conn.getHeaderField("X-Video-Height");
+                if (sw != null) vidW = Integer.parseInt(sw.trim());
+                if (sh != null) vidH = Integer.parseInt(sh.trim());
+            } catch (Exception ignored) {
+            }
+
+            runOnUiThread(() -> {
+                pcH264Surface.setVisibility(View.VISIBLE);
+                pcScreenView.setVisibility(View.GONE);
+            });
+
+            Surface surface = null;
+            for (int i = 0; i < 40 && screenStreamRunning.get(); i++) {
+                Surface s = pcH264Surface.getHolder().getSurface();
+                if (s != null && s.isValid()) {
+                    surface = s;
+                    break;
+                }
+                Thread.sleep(25);
+            }
+            if (surface == null) {
+                return false;
+            }
+
+            MediaFormat format = MediaFormat.createVideoFormat("video/avc", vidW, vidH);
+            codec = MediaCodec.createDecoderByType("video/avc");
+            codec.configure(format, surface, null, 0);
+            codec.start();
+
+            DataInputStream dis = new DataInputStream(new BufferedInputStream(conn.getInputStream(), 128 * 1024));
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            while (screenStreamRunning.get() && livePcOpen && wifiReachable) {
+                int len = dis.readInt();
+                if (len <= 0 || len > 2 * 1024 * 1024) break;
+                byte[] nalu = new byte[len];
+                dis.readFully(nalu);
+
+                int inIdx = codec.dequeueInputBuffer(15000);
+                if (inIdx >= 0) {
+                    ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                    if (inBuf != null) {
+                        inBuf.clear();
+                        inBuf.put(nalu);
+                        codec.queueInputBuffer(inIdx, 0, len, System.nanoTime() / 1000L, 0);
+                    }
+                }
+                int outIdx = codec.dequeueOutputBuffer(info, 0);
+                while (outIdx >= 0) {
+                    codec.releaseOutputBuffer(outIdx, true);
+                    outIdx = codec.dequeueOutputBuffer(info, 0);
+                }
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (codec != null) {
+                try {
+                    codec.stop();
+                } catch (Exception ignored) {
+                }
+                try {
+                    codec.release();
+                } catch (Exception ignored) {
+                }
+            }
+            screenStreamConn = null;
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void runMjpegStreamLoop(String h, int p) {
+        runOnUiThread(() -> {
+            pcH264Surface.setVisibility(View.GONE);
+            pcScreenView.setVisibility(View.VISIBLE);
+        });
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("http://" + h + ":" + p + "/screen/stream?w=840&fps=18");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(2000);
+            conn.setReadTimeout(6000);
+            screenStreamConn = conn;
+            if (conn.getResponseCode() != 200) return;
+            try (InputStream is = new BufferedInputStream(conn.getInputStream(), 64 * 1024)) {
+                while (screenStreamRunning.get() && livePcOpen && wifiReachable) {
+                    String line = readAsciiLine(is);
+                    if (line == null) break;
+                    if (!line.startsWith("--")) continue;
+                    int contentLen = -1;
+                    while (true) {
+                        String hdr = readAsciiLine(is);
+                        if (hdr == null) {
+                            contentLen = -2;
+                            break;
+                        }
+                        if (hdr.isEmpty()) break;
+                        String lower = hdr.toLowerCase();
+                        if (lower.startsWith("content-length:")) {
+                            try {
+                                contentLen = Integer.parseInt(hdr.substring(15).trim());
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    }
+                    if (contentLen == -2) break;
+                    if (contentLen <= 0 || contentLen > 4 * 1024 * 1024) continue;
+                    byte[] jpeg = new byte[contentLen];
+                    int off = 0;
+                    while (off < contentLen) {
+                        int r = is.read(jpeg, off, contentLen - off);
+                        if (r < 0) {
+                            off = -1;
+                            break;
+                        }
+                        off += r;
+                    }
+                    if (off != contentLen) break;
+                    Bitmap bmp = BitmapFactory.decodeByteArray(jpeg, 0, contentLen);
+                    if (bmp != null) {
+                        runOnUiThread(() -> pcScreenView.setImageBitmap(bmp));
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            screenStreamConn = null;
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void stopScreenStream() {
+        screenStreamRunning.set(false);
+        HttpURLConnection conn = screenStreamConn;
+        screenStreamConn = null;
+        if (conn != null) {
+            new Thread(() -> {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }, "mjpeg-close").start();
+        }
+    }
+
+    private static String readAsciiLine(InputStream is) throws IOException {
+        StringBuilder sb = new StringBuilder(64);
+        int b;
+        while ((b = is.read()) != -1) {
+            if (b == '\n') {
+                int len = sb.length();
+                if (len > 0 && sb.charAt(len - 1) == '\r') {
+                    sb.setLength(len - 1);
+                }
+                return sb.toString();
+            }
+            sb.append((char) b);
+        }
+        return sb.length() > 0 ? sb.toString() : null;
     }
 
     private void toggleLivePc() {
@@ -1967,15 +2684,20 @@ public class MainActivity extends Activity implements SensorEventListener {
         btnLivePc.setBackgroundResource(livePcOpen ? R.drawable.btn_primary : R.drawable.btn_secondary);
         btnLivePc.setTextColor(livePcOpen ? 0xFFFFFFFF : getColor(R.color.text_primary));
         btnLivePc.setText(livePcOpen ? "Live PC (Streaming)" : "Live PC");
-        if (livePcOpen) {
-            pollPcScreen();
+        if (livePcOpen && wifiReachable) {
+            startScreenStream();
+        } else {
+            stopScreenStream();
+            if (livePcOpen) {
+                pollPcScreen();
+            }
         }
     }
 
     private void togglePcZoom() {
         pcZoomed = !pcZoomed;
         float dp = getResources().getDisplayMetrics().density;
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) pcScreenView.getLayoutParams();
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) pcScreenContainer.getLayoutParams();
         if (pcZoomed) {
             lp.width = Math.round(640 * dp);
             lp.height = Math.round(400 * dp);
@@ -1989,7 +2711,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             btnPcZoom.setBackgroundResource(R.drawable.btn_secondary);
             btnPcZoom.setTextColor(getColor(R.color.text_primary));
         }
-        pcScreenView.setLayoutParams(lp);
+        pcScreenContainer.setLayoutParams(lp);
     }
 
     private void pollPcScreen() {
@@ -2036,12 +2758,50 @@ public class MainActivity extends Activity implements SensorEventListener {
         });
     }
 
+    private void sendPcMouseDelta(int dx, int dy) {
+        String host = transport.getHost();
+        boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
+        if (!useBt && (host == null || host.isEmpty())) return;
+        int port = transport.getPort();
+        mouseExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                org.json.JSONObject body = new org.json.JSONObject();
+                body.put("action", "rmove");
+                body.put("dx", dx);
+                body.put("dy", dy);
+                if (useBt) {
+                    body.put("cmd", "mouse");
+                    transport.getBtClient().sendJsonLine(body.toString());
+                } else {
+                    URL url = new URL("http://" + host + ":" + port + "/mouse");
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout(800);
+                    conn.setReadTimeout(1000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                    conn.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(bytes);
+                        os.flush();
+                    }
+                    conn.getResponseCode();
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
     private void sendPcMouse(String action, float nx, float ny) {
         String host = transport.getHost();
         boolean useBt = !wifiReachable && transport.getBtClient().isConnected();
         if (!useBt && (host == null || host.isEmpty())) return;
         int port = transport.getPort();
-        clipExecutor.execute(() -> {
+        mouseExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
                 org.json.JSONObject body = new org.json.JSONObject();
@@ -2056,8 +2816,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                     conn = (HttpURLConnection) url.openConnection();
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
-                    conn.setConnectTimeout(1500);
-                    conn.setReadTimeout(2000);
+                    conn.setConnectTimeout(1000);
+                    conn.setReadTimeout(1500);
                     conn.setRequestProperty("Content-Type", "application/json");
                     byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
                     conn.setFixedLengthStreamingMode(bytes.length);
@@ -2071,7 +2831,9 @@ public class MainActivity extends Activity implements SensorEventListener {
             } finally {
                 if (conn != null) conn.disconnect();
             }
-            pollPcScreen();
+            if (!screenStreamRunning.get() && !sseConnected) {
+                pollPcScreen();
+            }
         });
     }
 
@@ -2122,7 +2884,8 @@ public class MainActivity extends Activity implements SensorEventListener {
         btnTermMirror.setBackgroundResource(termMirrorOpen ? R.drawable.btn_primary : R.drawable.btn_secondary);
         btnTermMirror.setTextColor(termMirrorOpen ? 0xFFFFFFFF : getColor(R.color.text_primary));
         btnTermMirror.setText(termMirrorOpen ? "Live Terminal Mirror (Live)" : "Live Terminal Mirror");
-        if (termMirrorOpen) {
+        pushSseWatchState();
+        if (termMirrorOpen && !sseConnected) {
             pollTerminalMirror();
         }
     }
@@ -2135,7 +2898,10 @@ public class MainActivity extends Activity implements SensorEventListener {
         btnTermSrcDaemon.setBackgroundResource(!isTmux ? R.drawable.btn_primary : R.drawable.btn_secondary);
         btnTermSrcDaemon.setTextColor(!isTmux ? 0xFFFFFFFF : getColor(R.color.text_primary));
         lastTermOutput = "";
-        pollTerminalMirror();
+        pushSseWatchState();
+        if (!sseConnected) {
+            pollTerminalMirror();
+        }
     }
 
     private void pollTerminalMirror() {
@@ -2297,6 +3063,146 @@ public class MainActivity extends Activity implements SensorEventListener {
                 if (conn != null) conn.disconnect();
             }
         });
+    }
+
+    private boolean isNotificationListenerEnabled() {
+        String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+        if (flat == null || flat.isEmpty()) return false;
+        ComponentName cn = new ComponentName(this, SmartNotificationListener.class);
+        return flat.contains(cn.flattenToString()) || flat.contains(getPackageName() + "/");
+    }
+
+    private void updateNotifSyncButtons() {
+        if (btnNotifSync != null) {
+            btnNotifSync.setText(notifSyncEnabled ? "Notification & OTP Sync: ON" : "Notification & OTP Sync: OFF");
+            btnNotifSync.setBackgroundResource(notifSyncEnabled ? R.drawable.btn_primary : R.drawable.btn_secondary);
+            btnNotifSync.setTextColor(notifSyncEnabled ? 0xFFFFFFFF : getColor(R.color.text_primary));
+        }
+        if (btnNotifAccess != null) {
+            boolean granted = isNotificationListenerEnabled();
+            btnNotifAccess.setText(granted ? "Notification Access: Granted ✓" : "Grant Notification Access (Tap to Enable)");
+            btnNotifAccess.setTextColor(granted ? 0xFF16A34A : getColor(R.color.accent_blue));
+        }
+        if (btnCallAutoPause != null) {
+            btnCallAutoPause.setText(callAutoPauseEnabled ? "Auto-Pause PC Media on Call: ON" : "Auto-Pause PC Media on Call: OFF");
+            btnCallAutoPause.setBackgroundResource(callAutoPauseEnabled ? R.drawable.btn_primary : R.drawable.btn_secondary);
+            btnCallAutoPause.setTextColor(callAutoPauseEnabled ? 0xFFFFFFFF : getColor(R.color.text_primary));
+        }
+    }
+
+    private void registerPhoneCallReceiver() {
+        phoneStateReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (!callAutoPauseEnabled || intent == null) return;
+                String state = intent.getStringExtra(TelephonyManager.EXTRA_STATE);
+                if (TelephonyManager.EXTRA_STATE_RINGING.equals(state)
+                        || TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state)) {
+                    if (!inPhoneCall) {
+                        inPhoneCall = true;
+                        sendMediaAction("call_ringing", null);
+                    }
+                } else if (TelephonyManager.EXTRA_STATE_IDLE.equals(state)) {
+                    if (inPhoneCall) {
+                        inPhoneCall = false;
+                        sendMediaAction("call_ended", null);
+                    }
+                }
+            }
+        };
+        try {
+            registerReceiver(phoneStateReceiver, new IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void refreshMediaStatus() {
+        String host = transport.getHost();
+        if (!wifiReachable || host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        mediaExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("http://" + host + ":" + port + "/media");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(2000);
+                if (conn.getResponseCode() != 200) return;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                runOnUiThread(() -> updateMediaUi(obj));
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void sendMediaAction(String action, Double value) {
+        String host = transport.getHost();
+        if (!wifiReachable || host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        mediaExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                org.json.JSONObject body = new org.json.JSONObject();
+                body.put("action", action);
+                if (value != null) body.put("value", value);
+                URL url = new URL("http://" + host + ":" + port + "/media");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(2000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                    os.flush();
+                }
+                if (conn.getResponseCode() == 200) {
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                    }
+                    org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                    runOnUiThread(() -> updateMediaUi(obj));
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void updateMediaUi(org.json.JSONObject obj) {
+        if (mediaTitle == null) return;
+        String status = obj.optString("status", "Stopped");
+        String title = obj.optString("title", "");
+        String artist = obj.optString("artist", "");
+        int vol = Math.max(0, Math.min(100, obj.optInt("volume", 50)));
+        boolean muted = obj.optBoolean("muted", false);
+
+        if (title.isEmpty()) {
+            mediaTitle.setText("No active media player");
+            mediaArtist.setText("Open YouTube, Spotify, or VLC on PC");
+        } else {
+            mediaTitle.setText(title);
+            mediaArtist.setText(artist.isEmpty() ? status : artist + " • " + status);
+        }
+        btnMediaPlay.setText("Playing".equals(status) ? "⏸" : "▶");
+        btnMediaMute.setText(muted ? "🔇" : "🔊");
+        updatingSeekVol = true;
+        seekMediaVol.setProgress(vol);
+        mediaVolLabel.setText(vol + "%");
+        updatingSeekVol = false;
     }
 
     private void updateClipSyncButton() {
@@ -2771,16 +3677,28 @@ public class MainActivity extends Activity implements SensorEventListener {
             } catch (Exception ignored) {
             }
         }
+        if (phoneStateReceiver != null) {
+            try {
+                unregisterReceiver(phoneStateReceiver);
+            } catch (Exception ignored) {
+            }
+        }
         if (clipboardManager != null) {
             clipboardManager.removePrimaryClipChangedListener(phoneClipListener);
         }
+        stopSseStream();
+        stopScreenStream();
         closeCamera();
         stopCameraThread();
         transport.getBtClient().close();
         autoPairScheduler.shutdownNow();
         uploadPool.shutdownNow();
         screenExecutor.shutdownNow();
+        mjpegExecutor.shutdownNow();
+        mouseExecutor.shutdownNow();
+        mediaExecutor.shutdownNow();
         inboxExecutor.shutdownNow();
+        sseExecutor.shutdownNow();
         clipExecutor.shutdownNow();
         netExecutor.shutdownNow();
         super.onDestroy();
