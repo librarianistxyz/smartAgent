@@ -72,6 +72,7 @@ import android.view.SurfaceView;
 import android.util.Base64;
 import android.util.Size;
 import android.view.Gravity;
+import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.inputmethod.InputMethodManager;
 import android.view.MotionEvent;
@@ -89,6 +90,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -113,6 +115,8 @@ import java.net.Socket;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -143,6 +147,12 @@ public class MainActivity extends Activity implements SensorEventListener {
     private static final String KEY_CLIP_SYNC = "clip_sync_enabled";
     private static final String KEY_NOTIF_SYNC = "notif_sync_enabled";
     private static final String KEY_CALL_AUTOPAUSE = "call_autopause_enabled";
+    private static final String KEY_LOCK_PIN_HASH = "lock_pin_hash";
+    private static final String KEY_LOCK_PIN_SALT = "lock_pin_salt";
+    private static final String KEY_LOCK_FP_ENABLED = "lock_fp_enabled";
+    private static final String KEY_LOCK_SESSION_EXPIRES_MS = "lock_session_expires_ms";
+    private static final String KEY_THEME_MODE = "theme_mode";
+    private static final long SESSION_DURATION_MS = 7L * 24L * 60L * 60L * 1000L;
     private static final int BIO_TCP_PORT = 29422;
     private static final int BIO_UDP_PORT = 29423;
     private static final int BIO_RFCOMM_CH = 22;
@@ -236,6 +246,15 @@ public class MainActivity extends Activity implements SensorEventListener {
     private Button btnPcRClick;
     private Button btnPcZoom;
     private EditText inputPcUnlock;
+    private View panelMoreSettings;
+    private boolean moreSettingsOpen = false;
+    private View overlayAppLock;
+    private TextView appLockStatus;
+    private Button btnAppUnlockFp, btnAppUnlockPin;
+    private TextView settingsLockStatus;
+    private TextView settingsSessionStatus;
+    private Switch switchSettingsFp;
+    private Button btnThemeSystem, btnThemeLight, btnThemeDark;
     private boolean livePcOpen = false;
     private boolean pcTrackpadMode = false;
     private boolean pcRightClickNext = false;
@@ -280,6 +299,9 @@ public class MainActivity extends Activity implements SensorEventListener {
     private final ExecutorService clipExecutor = Executors.newSingleThreadExecutor();
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private android.net.wifi.WifiManager.WifiLock wifiLock;
+    private final java.util.concurrent.atomic.AtomicInteger wifiPingFailures = new java.util.concurrent.atomic.AtomicInteger(0);
+    private volatile long lastSseActivityMs = 0L;
 
     private final List<Uri> queuedFiles = new ArrayList<>();
     private final AtomicBoolean throwingFiles = new AtomicBoolean(false);
@@ -317,12 +339,29 @@ public class MainActivity extends Activity implements SensorEventListener {
     private SharedPreferences prefs;
 
     @Override
+    protected void attachBaseContext(Context newBase) {
+        SharedPreferences p = newBase.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String mode = p.getString(KEY_THEME_MODE, "system");
+        if ("dark".equals(mode) || "light".equals(mode)) {
+            android.content.res.Configuration cfg =
+                    new android.content.res.Configuration(newBase.getResources().getConfiguration());
+            int nightBit = "dark".equals(mode)
+                    ? android.content.res.Configuration.UI_MODE_NIGHT_YES
+                    : android.content.res.Configuration.UI_MODE_NIGHT_NO;
+            cfg.uiMode = (cfg.uiMode & ~android.content.res.Configuration.UI_MODE_NIGHT_MASK) | nightBit;
+            super.attachBaseContext(newBase.createConfigurationContext(cfg));
+        } else {
+            super.attachBaseContext(newBase);
+        }
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
+        prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        applyThemeBeforeSetContent();
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(R.layout.activity_main);
-
-        prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
 
         viewHome = findViewById(R.id.view_home);
         viewUnlock = findViewById(R.id.view_unlock);
@@ -515,6 +554,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             inputPcUnlock.setText("");
             sendPcWake(pw);
         });
+        initSettingsDropdown();
         pcVScroll.setOnTouchListener((v, event) -> {
             v.getParent().requestDisallowInterceptTouchEvent(true);
             if ((event.getAction() & MotionEvent.ACTION_MASK) == MotionEvent.ACTION_UP) {
@@ -829,16 +869,24 @@ public class MainActivity extends Activity implements SensorEventListener {
                 } else {
                     String h = transport.getHost();
                     if (h == null || h.isEmpty()) {
+                        wifiPingFailures.set(0);
                         wifiReachable = false;
-                stopSseStream();
-                stopScreenStream();
+                        stopSseStream();
+                        stopScreenStream();
                         discoverPcAsync();
+                    } else if (sseConnected && (System.currentTimeMillis() - lastSseActivityMs) < 20_000L) {
+                        // Healthy SSE stream (events or keepalive within 20s) — don't tear down Wi-Fi on a redundant ping
+                        wifiPingFailures.set(0);
                     } else {
                         String ping = NativeScanner.nativePingPc(h, transport.getPort());
-                        if (ping == null || ping.startsWith("ERR:") || !ping.contains("de-librarian")) {
+                        if (ping != null && !ping.startsWith("ERR:") && ping.contains("de-librarian")) {
+                            wifiPingFailures.set(0);
+                        } else if (wifiPingFailures.incrementAndGet() >= 3) {
+                            // Require 3 consecutive failed pings before dropping Wi-Fi/SSE
+                            wifiPingFailures.set(0);
                             wifiReachable = false;
-                stopSseStream();
-                stopScreenStream();
+                            stopSseStream();
+                            stopScreenStream();
                             discoverPcAsync();
                         }
                     }
@@ -1110,17 +1158,18 @@ public class MainActivity extends Activity implements SensorEventListener {
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    wifiReachable = false;
-                stopSseStream();
-                stopScreenStream();
-                    discoverPcAsync();
+                    // Don't kill an already-healthy SSE session on transient network callbacks
+                    if (!wifiReachable || !sseConnected) {
+                        discoverPcAsync();
+                    }
                 }
 
                 @Override
                 public void onLost(Network network) {
+                    wifiPingFailures.set(0);
                     wifiReachable = false;
-                stopSseStream();
-                stopScreenStream();
+                    stopSseStream();
+                    stopScreenStream();
                     discoverPcAsync();
                 }
             };
@@ -1186,6 +1235,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                     int lanPort = extractPort(savedLan);
                     String ping = NativeScanner.nativePingPc(lanIp, lanPort);
                     if (ping != null && !ping.startsWith("ERR:") && ping.contains("de-librarian")) {
+                        wifiPingFailures.set(0);
                         wifiReachable = true;
                         transport.setEndpoint(savedLan);
                         refreshStatusBanner();
@@ -1203,6 +1253,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                         String[] parts = found.split("\\|", 2);
                         String endpoint = parts[0];
                         String hostname = parts.length > 1 ? parts[1] : "PC";
+                        wifiPingFailures.set(0);
                         wifiReachable = true;
                         transport.setEndpoint(endpoint);
                         prefs.edit().putString(KEY_HOST, endpoint).apply();
@@ -1226,6 +1277,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                     int tsPort = extractPort(ts);
                     String ping = NativeScanner.nativePingPc(tsHost, tsPort);
                     if (ping != null && !ping.startsWith("ERR:") && ping.contains("de-librarian")) {
+                        wifiPingFailures.set(0);
                         wifiReachable = true;
                         transport.setEndpoint(ts);
                         ensureSseStream();
@@ -2218,6 +2270,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     @Override
     protected void onResume() {
         super.onResume();
+        acquireWifiLock();
         if (currentTab == Tab.SCAN && previewView.isAvailable() && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             openCamera();
         }
@@ -2231,6 +2284,7 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     @Override
     protected void onPause() {
+        releaseWifiLock();
         if (sensorManager != null) {
             sensorManager.unregisterListener(this);
         }
@@ -2239,6 +2293,35 @@ public class MainActivity extends Activity implements SensorEventListener {
         closeCamera();
         stopCameraThread();
         super.onPause();
+    }
+
+    private void acquireWifiLock() {
+        try {
+            if (wifiLock == null) {
+                android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                        getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                            ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                            : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    wifiLock = wm.createWifiLock(mode, "de-librarian:wifi");
+                    wifiLock.setReferenceCounted(false);
+                }
+            }
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void releaseWifiLock() {
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private void ensureSseStream() {
@@ -2280,12 +2363,14 @@ public class MainActivity extends Activity implements SensorEventListener {
                         continue;
                     }
                     sseConnected = true;
+                    lastSseActivityMs = System.currentTimeMillis();
                     try (BufferedReader br = new BufferedReader(
                             new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                         String eventName = "message";
                         StringBuilder dataBuf = new StringBuilder();
                         String line;
                         while (sseRunning.get() && (line = br.readLine()) != null) {
+                            lastSseActivityMs = System.currentTimeMillis();
                             if (line.isEmpty()) {
                                 if (dataBuf.length() > 0) {
                                     handleSseEvent(eventName, dataBuf.toString());
@@ -3063,6 +3148,416 @@ public class MainActivity extends Activity implements SensorEventListener {
                 if (conn != null) conn.disconnect();
             }
         });
+    }
+
+    private void applyThemeBeforeSetContent() {
+        String mode = prefs.getString(KEY_THEME_MODE, "system");
+        boolean isDark;
+        if ("dark".equals(mode)) {
+            isDark = true;
+        } else if ("light".equals(mode)) {
+            isDark = false;
+        } else {
+            int nightFlags = getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            isDark = (nightFlags == android.content.res.Configuration.UI_MODE_NIGHT_YES);
+        }
+        setTheme(isDark ? R.style.AppTheme_Dark : R.style.AppTheme);
+        if (getWindow() != null) {
+            getWindow().setStatusBarColor(isDark ? 0xFF0B1120 : 0xFFF8FAFC);
+            getWindow().setNavigationBarColor(isDark ? 0xFF0F172A : 0xFFFFFFFF);
+            int flags = getWindow().getDecorView().getSystemUiVisibility();
+            if (isDark) {
+                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            } else {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            }
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        }
+    }
+
+    private void initSettingsDropdown() {
+        View btnMoreSettings = findViewById(R.id.btn_more_settings);
+        panelMoreSettings = findViewById(R.id.panel_more_settings);
+        overlayAppLock = findViewById(R.id.overlay_app_lock);
+        appLockStatus = findViewById(R.id.app_lock_status);
+        btnAppUnlockFp = findViewById(R.id.btn_app_unlock_fp);
+        btnAppUnlockPin = findViewById(R.id.btn_app_unlock_pin);
+        Button btnSettingsLockPc = findViewById(R.id.btn_settings_lock_pc);
+        Button btnSettingsUnlockPc = findViewById(R.id.btn_settings_unlock_pc);
+        settingsLockStatus = findViewById(R.id.settings_lock_status);
+        Button btnSettingsSetPin = findViewById(R.id.btn_settings_set_pin);
+        switchSettingsFp = findViewById(R.id.switch_settings_fp);
+        settingsSessionStatus = findViewById(R.id.settings_session_status);
+        Button btnSettingsSaveSession = findViewById(R.id.btn_settings_save_session);
+        Button btnSettingsClearSession = findViewById(R.id.btn_settings_clear_session);
+        btnThemeSystem = findViewById(R.id.btn_theme_system);
+        btnThemeLight = findViewById(R.id.btn_theme_light);
+        btnThemeDark = findViewById(R.id.btn_theme_dark);
+
+        if (btnAppUnlockFp != null) {
+            btnAppUnlockFp.setOnClickListener(v -> promptLocalFingerprint(
+                    "Unlock De Librarian",
+                    "Verify fingerprint to open the app",
+                    this::unlockAppAndSaveSession,
+                    () -> showVerifyPinDialog("Unlock App with PIN", this::unlockAppAndSaveSession)
+            ));
+        }
+        if (btnAppUnlockPin != null) {
+            btnAppUnlockPin.setOnClickListener(v -> {
+                if (hasPinConfigured()) {
+                    showVerifyPinDialog("Unlock App with PIN", this::unlockAppAndSaveSession);
+                } else {
+                    setAppLockStatus("No PIN set yet", getColor(R.color.status_warn));
+                }
+            });
+        }
+
+        if (btnMoreSettings != null && panelMoreSettings != null) {
+            btnMoreSettings.setOnClickListener(v -> {
+                moreSettingsOpen = !moreSettingsOpen;
+                panelMoreSettings.setVisibility(moreSettingsOpen ? View.VISIBLE : View.GONE);
+                if (moreSettingsOpen) {
+                    refreshSettingsUi();
+                }
+            });
+        }
+        if (switchSettingsFp != null) {
+            switchSettingsFp.setChecked(prefs.getBoolean(KEY_LOCK_FP_ENABLED, false));
+            switchSettingsFp.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                prefs.edit().putBoolean(KEY_LOCK_FP_ENABLED, isChecked).apply();
+                setSettingsLockStatus(isChecked ? "App fingerprint lock enabled" : "App fingerprint lock disabled", getColor(R.color.text_secondary));
+            });
+        }
+        if (btnSettingsLockPc != null) {
+            btnSettingsLockPc.setOnClickListener(v -> lockAppNow());
+        }
+        if (btnSettingsUnlockPc != null) {
+            btnSettingsUnlockPc.setOnClickListener(v -> startSettingsUnlockFlow());
+        }
+        if (btnSettingsSetPin != null) {
+            btnSettingsSetPin.setOnClickListener(v -> showSetPinDialog());
+        }
+        if (btnSettingsSaveSession != null) {
+            btnSettingsSaveSession.setOnClickListener(v -> authenticateForSessionSave());
+        }
+        if (btnSettingsClearSession != null) {
+            btnSettingsClearSession.setOnClickListener(v -> {
+                prefs.edit().remove(KEY_LOCK_SESSION_EXPIRES_MS).apply();
+                refreshSettingsUi();
+                setSettingsLockStatus("Saved session cleared", getColor(R.color.text_secondary));
+            });
+        }
+        if (btnThemeSystem != null) {
+            btnThemeSystem.setOnClickListener(v -> setAppThemeMode("system"));
+        }
+        if (btnThemeLight != null) {
+            btnThemeLight.setOnClickListener(v -> setAppThemeMode("light"));
+        }
+        if (btnThemeDark != null) {
+            btnThemeDark.setOnClickListener(v -> setAppThemeMode("dark"));
+        }
+        refreshSettingsUi();
+        maybeShowAppLockOnLaunch();
+    }
+
+    private void setAppThemeMode(String mode) {
+        String current = prefs.getString(KEY_THEME_MODE, "system");
+        prefs.edit().putString(KEY_THEME_MODE, mode).apply();
+        updateThemeButtons();
+        if (!mode.equals(current)) {
+            recreate();
+        }
+    }
+
+    private void updateThemeButtons() {
+        String mode = prefs.getString(KEY_THEME_MODE, "system");
+        styleThemeButton(btnThemeSystem, "system".equals(mode));
+        styleThemeButton(btnThemeLight, "light".equals(mode));
+        styleThemeButton(btnThemeDark, "dark".equals(mode));
+    }
+
+    private void styleThemeButton(Button btn, boolean active) {
+        if (btn == null) return;
+        btn.setBackgroundResource(active ? R.drawable.btn_primary : R.drawable.btn_secondary);
+        btn.setTextColor(active ? 0xFFFFFFFF : getColor(R.color.text_primary));
+    }
+
+    private void setSettingsLockStatus(String msg, int color) {
+        runOnUiThread(() -> {
+            if (settingsLockStatus != null) {
+                settingsLockStatus.setText(msg);
+                settingsLockStatus.setTextColor(color);
+            }
+        });
+    }
+
+    private boolean hasSavedSession() {
+        long expires = prefs.getLong(KEY_LOCK_SESSION_EXPIRES_MS, 0L);
+        return expires > System.currentTimeMillis();
+    }
+
+    private void saveSevenDaySession() {
+        long expires = System.currentTimeMillis() + SESSION_DURATION_MS;
+        prefs.edit().putLong(KEY_LOCK_SESSION_EXPIRES_MS, expires).apply();
+        refreshSettingsUi();
+    }
+
+    private boolean hasPinConfigured() {
+        return !prefs.getString(KEY_LOCK_PIN_HASH, "").isEmpty();
+    }
+
+    private void refreshSettingsUi() {
+        updateThemeButtons();
+        if (settingsSessionStatus != null) {
+            long expires = prefs.getLong(KEY_LOCK_SESSION_EXPIRES_MS, 0L);
+            long rem = expires - System.currentTimeMillis();
+            if (rem > 0) {
+                long days = rem / (24L * 60L * 60L * 1000L);
+                long hours = (rem % (24L * 60L * 60L * 1000L)) / (60L * 60L * 1000L);
+                settingsSessionStatus.setText("Active — expires in " + days + "d " + hours + "h");
+                settingsSessionStatus.setTextColor(getColor(R.color.status_ok));
+            } else {
+                settingsSessionStatus.setText("No active saved session");
+                settingsSessionStatus.setTextColor(getColor(R.color.text_secondary));
+            }
+        }
+    }
+
+    private String hashPin(String pin, String saltHex) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update((saltHex + ":" + pin).getBytes(StandardCharsets.UTF_8));
+            byte[] digest = md.digest();
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String generateSaltHex() {
+        byte[] bytes = new byte[16];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    private boolean verifyPin(String pin) {
+        String savedHash = prefs.getString(KEY_LOCK_PIN_HASH, "");
+        String savedSalt = prefs.getString(KEY_LOCK_PIN_SALT, "");
+        if (savedHash.isEmpty() || savedSalt.isEmpty()) return false;
+        return savedHash.equals(hashPin(pin, savedSalt));
+    }
+
+    private void showSetPinDialog() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        layout.setPadding(pad, pad / 2, pad, 0);
+
+        EditText pin1 = new EditText(this);
+        pin1.setHint("Enter new PIN (4-8 digits)");
+        pin1.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        layout.addView(pin1);
+
+        EditText pin2 = new EditText(this);
+        pin2.setHint("Confirm PIN");
+        pin2.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        layout.addView(pin2);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Set Unlock PIN")
+                .setView(layout)
+                .setPositiveButton("Save", (d, w) -> {
+                    String a = pin1.getText().toString().trim();
+                    String b = pin2.getText().toString().trim();
+                    if (a.length() < 4 || a.length() > 8) {
+                        Toast.makeText(this, "PIN must be 4-8 digits", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (!a.equals(b)) {
+                        Toast.makeText(this, "PINs do not match", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String salt = generateSaltHex();
+                    prefs.edit()
+                            .putString(KEY_LOCK_PIN_SALT, salt)
+                            .putString(KEY_LOCK_PIN_HASH, hashPin(a, salt))
+                            .apply();
+                    setSettingsLockStatus("Unlock PIN saved", getColor(R.color.status_ok));
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showVerifyPinDialog(String title, Runnable onSuccess) {
+        EditText pinInput = new EditText(this);
+        pinInput.setHint("Enter PIN");
+        pinInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setPadding(pad, pad / 2, pad, 0);
+        layout.addView(pinInput, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(layout)
+                .setPositiveButton("Unlock", (d, w) -> {
+                    if (verifyPin(pinInput.getText().toString().trim())) {
+                        onSuccess.run();
+                    } else {
+                        setSettingsLockStatus("Incorrect PIN", getColor(R.color.status_err));
+                        Toast.makeText(this, "Incorrect PIN", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void promptLocalFingerprint(String title, String subtitle, Runnable onSuccess, Runnable onFallbackPin) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            BiometricPrompt.Builder builder = new BiometricPrompt.Builder(this)
+                    .setTitle(title)
+                    .setSubtitle(subtitle);
+            if (hasPinConfigured()) {
+                builder.setNegativeButton("Use PIN", getMainExecutor(), (d, w) -> onFallbackPin.run());
+            } else {
+                builder.setNegativeButton("Cancel", getMainExecutor(), (d, w) ->
+                        setSettingsLockStatus("Fingerprint cancelled", getColor(R.color.text_secondary)));
+            }
+            CancellationSignal cs = new CancellationSignal();
+            builder.build().authenticate(cs, getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                @Override
+                public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                    onSuccess.run();
+                }
+
+                @Override
+                public void onAuthenticationError(int errorCode, CharSequence errString) {
+                    if (hasPinConfigured() && errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED) {
+                        onFallbackPin.run();
+                    } else {
+                        setSettingsLockStatus(errString != null ? errString.toString() : "Auth failed", getColor(R.color.status_err));
+                    }
+                }
+            });
+        } else if (hasPinConfigured()) {
+            onFallbackPin.run();
+        } else {
+            onSuccess.run();
+        }
+    }
+
+    private void setAppLockStatus(String msg, int color) {
+        runOnUiThread(() -> {
+            if (appLockStatus != null) {
+                appLockStatus.setText(msg);
+                appLockStatus.setTextColor(color);
+            }
+        });
+    }
+
+    private boolean isAppLockConfigured() {
+        return hasPinConfigured() || prefs.getBoolean(KEY_LOCK_FP_ENABLED, false);
+    }
+
+    private void maybeShowAppLockOnLaunch() {
+        if (isAppLockConfigured() && !hasSavedSession()) {
+            showAppLockOverlay(true);
+        }
+    }
+
+    private void showAppLockOverlay(boolean autoPromptFp) {
+        if (overlayAppLock == null) return;
+        boolean fpEnabled = prefs.getBoolean(KEY_LOCK_FP_ENABLED, false);
+        boolean pinSet = hasPinConfigured();
+        if (btnAppUnlockFp != null) {
+            btnAppUnlockFp.setVisibility(fpEnabled ? View.VISIBLE : View.GONE);
+        }
+        if (btnAppUnlockPin != null) {
+            btnAppUnlockPin.setVisibility(pinSet ? View.VISIBLE : View.GONE);
+        }
+        setAppLockStatus("Verify with Fingerprint or PIN to continue", getColor(R.color.text_secondary));
+        overlayAppLock.setVisibility(View.VISIBLE);
+        if (autoPromptFp && fpEnabled) {
+            promptLocalFingerprint(
+                    "Unlock De Librarian",
+                    "Verify fingerprint to open the app",
+                    this::unlockAppAndSaveSession,
+                    () -> {
+                        if (pinSet) {
+                            showVerifyPinDialog("Unlock App with PIN", this::unlockAppAndSaveSession);
+                        }
+                    }
+            );
+        }
+    }
+
+    private void unlockAppAndSaveSession() {
+        saveSevenDaySession();
+        if (overlayAppLock != null) {
+            overlayAppLock.setVisibility(View.GONE);
+        }
+        setSettingsLockStatus("App unlocked & session saved for 7 days", getColor(R.color.status_ok));
+    }
+
+    private void lockAppNow() {
+        if (!isAppLockConfigured()) {
+            setSettingsLockStatus("Set a PIN or enable Fingerprint first", getColor(R.color.status_warn));
+            showSetPinDialog();
+            return;
+        }
+        prefs.edit().remove(KEY_LOCK_SESSION_EXPIRES_MS).apply();
+        refreshSettingsUi();
+        vibrateShort();
+        showAppLockOverlay(true);
+    }
+
+    private void startSettingsUnlockFlow() {
+        if (!isAppLockConfigured()) {
+            setSettingsLockStatus("Set a PIN or enable Fingerprint first", getColor(R.color.status_warn));
+            showSetPinDialog();
+            return;
+        }
+        boolean fpEnabled = prefs.getBoolean(KEY_LOCK_FP_ENABLED, false);
+        Runnable doUnlockAndSave = () -> {
+            saveSevenDaySession();
+            setSettingsLockStatus("App unlocked & session saved for 7 days", getColor(R.color.status_ok));
+        };
+        if (fpEnabled) {
+            promptLocalFingerprint(
+                    "Test App Unlock",
+                    "Verify fingerprint to refresh 7-day session",
+                    doUnlockAndSave,
+                    () -> showVerifyPinDialog("Unlock App with PIN", doUnlockAndSave)
+            );
+        } else {
+            showVerifyPinDialog("Unlock App with PIN", doUnlockAndSave);
+        }
+    }
+
+    private void authenticateForSessionSave() {
+        boolean fpEnabled = prefs.getBoolean(KEY_LOCK_FP_ENABLED, false);
+        Runnable doSave = () -> {
+            saveSevenDaySession();
+            setSettingsLockStatus("Session saved for 7 days", getColor(R.color.status_ok));
+        };
+        if (fpEnabled) {
+            promptLocalFingerprint(
+                    "Save 7-Day Session",
+                    "Authenticate to keep app unlocked for 7 days",
+                    doSave,
+                    () -> showVerifyPinDialog("Enter PIN to Save Session", doSave)
+            );
+        } else if (hasPinConfigured()) {
+            showVerifyPinDialog("Enter PIN to Save Session", doSave);
+        } else {
+            doSave.run();
+        }
     }
 
     private boolean isNotificationListenerEnabled() {

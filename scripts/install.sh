@@ -129,19 +129,42 @@ fi
 # 8. Print helpful post-install checks
 echo ""
 echo "==> Optional runtime tool check:"
-for tool in notify-send xclip wl-copy xdotool gdbus wpctl tmux; do
+MISSING_ANY=0
+for tool in notify-send xclip wl-copy xdotool ffmpeg gdbus wpctl pactl tmux; do
     if command -v "$tool" >/dev/null 2>&1; then
         echo "    [ok]      $tool"
     else
         echo "    [missing] $tool (optional)"
+        MISSING_ANY=1
     fi
 done
+
+if [[ "$MISSING_ANY" -eq 1 ]]; then
+    echo ""
+    echo "==> To enable all optional desktop features:"
+    if command -v apt-get >/dev/null 2>&1; then
+        echo "    sudo apt install xclip wl-clipboard xdotool ffmpeg libnotify-bin tmux"
+    elif command -v pacman >/dev/null 2>&1; then
+        echo "    sudo pacman -S xclip wl-clipboard xdotool ffmpeg libnotify tmux"
+    elif command -v dnf >/dev/null 2>&1; then
+        echo "    sudo dnf install xclip wl-clipboard xdotool ffmpeg libnotify tmux"
+    elif command -v zypper >/dev/null 2>&1; then
+        echo "    sudo zypper install xclip wl-clipboard xdotool ffmpeg libnotify-tools tmux"
+    elif command -v apk >/dev/null 2>&1; then
+        echo "    sudo apk add xclip wl-clipboard xdotool ffmpeg libnotify tmux"
+    fi
+fi
 
 if command -v ufw >/dev/null 2>&1; then
     echo ""
     echo "==> If UFW firewall is enabled, allow LAN ports with:"
     echo "    sudo ufw allow 8787/tcp"
     echo "    sudo ufw allow 8788/udp"
+elif command -v firewall-cmd >/dev/null 2>&1; then
+    echo ""
+    echo "==> If firewalld is enabled, allow LAN ports with:"
+    echo "    sudo firewall-cmd --add-port=8787/tcp --add-port=8788/udp --permanent"
+    echo "    sudo firewall-cmd --reload"
 fi
 
 echo ""

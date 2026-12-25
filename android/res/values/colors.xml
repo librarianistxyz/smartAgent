@@ -2,6 +2,12 @@
 <resources>
     <color name="bg_dark">#F8FAFC</color>
     <color name="surface_card">#FFFFFF</color>
+    <color name="nav_bg">#FFFFFF</color>
+    <color name="btn_secondary_bg">#F1F5F9</color>
+    <color name="btn_secondary_stroke">#CBD5E1</color>
+    <color name="pill_bg_color">#F2FFFFFF</color>
+    <color name="badge_bg_color">#1A0284C7</color>
+    <color name="badge_stroke_color">#400284C7</color>
     <color name="accent_cyan">#0284C7</color>
     <color name="accent_blue">#2563EB</color>
     <color name="text_primary">#0F172A</color>

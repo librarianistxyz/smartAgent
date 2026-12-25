@@ -15,30 +15,71 @@ permissions:
   contents: write
 
 jobs:
-  release-linux-daemon:
+  build-daemon:
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            asset: de-librarian-daemon-linux-x86_64
+            apt_pkg: musl-tools
+          - target: aarch64-unknown-linux-musl
+            asset: de-librarian-daemon-linux-aarch64
+            apt_pkg: musl-tools gcc-aarch64-linux-gnu
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Install musl cross-compile tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt_pkg }}
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: daemon
+          key: ${{ matrix.target }}
 
-      - name: Build de-librarian-daemon (release, x86_64)
+      - name: Build static de-librarian-daemon (${{ matrix.target }})
         working-directory: daemon
-        run: cargo build --release --locked
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Stage release artifacts
+      - name: Stage asset
         run: |
           mkdir -p dist
-          cp daemon/target/release/de-librarian-daemon dist/de-librarian-daemon-linux-x86_64
-          chmod +x dist/de-librarian-daemon-linux-x86_64
-          (cd dist && sha256sum de-librarian-daemon-linux-x86_64 > SHA256SUMS)
+          cp "daemon/target/${{ matrix.target }}/release/de-librarian-daemon" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}"
+
+      - name: Upload staged asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish-release:
+    needs: build-daemon
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all staged binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum de-librarian-daemon-linux-* > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Create/update GitHub Release
         env:
@@ -48,13 +89,14 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \
               dist/de-librarian-daemon-linux-x86_64 \
+              dist/de-librarian-daemon-linux-aarch64 \
               dist/SHA256SUMS \
               --clobber
           else
             gh release create "$RELEASE_TAG" \
               dist/de-librarian-daemon-linux-x86_64 \
+              dist/de-librarian-daemon-linux-aarch64 \
               dist/SHA256SUMS \
               --title "De Librarian ${RELEASE_TAG}" \
               --generate-notes
           fi
-

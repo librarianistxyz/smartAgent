@@ -1212,6 +1212,34 @@ fn get_system_volume() -> (i32, bool) {
             }
         }
     }
+    if let Ok(out) = Command::new("pactl")
+        .args(["get-sink-volume", "@DEFAULT_SINK@"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let mut pct = 50;
+            for tok in s.split_whitespace() {
+                if let Some(num) = tok.strip_suffix('%') {
+                    if let Ok(v) = num.parse::<i32>() {
+                        pct = v.clamp(0, 150);
+                        break;
+                    }
+                }
+            }
+            let muted = Command::new("pactl")
+                .args(["get-sink-mute", "@DEFAULT_SINK@"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .map(|m| String::from_utf8_lossy(&m.stdout).to_lowercase().contains("yes"))
+                .unwrap_or(false);
+            return (pct, muted);
+        }
+    }
     (50, false)
 }
 
@@ -1289,26 +1317,55 @@ fn handle_media_action(state: &AppState, action: &str, value: Option<f64>) -> Re
             }
         }
         "vol_up" => {
-            let _ = Command::new("wpctl")
+            let ok = Command::new("wpctl")
                 .args(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"])
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                let _ = Command::new("pactl")
+                    .args(["set-sink-volume", "@DEFAULT_SINK@", "+5%"])
+                    .status();
+            }
         }
         "vol_down" => {
-            let _ = Command::new("wpctl")
+            let ok = Command::new("wpctl")
                 .args(["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                let _ = Command::new("pactl")
+                    .args(["set-sink-volume", "@DEFAULT_SINK@", "-5%"])
+                    .status();
+            }
         }
         "vol_set" => {
-            let pct = value.unwrap_or(50.0).clamp(0.0, 100.0) / 100.0;
-            let arg = format!("{:.2}", pct);
-            let _ = Command::new("wpctl")
+            let raw_pct = value.unwrap_or(50.0).clamp(0.0, 100.0);
+            let arg = format!("{:.2}", raw_pct / 100.0);
+            let ok = Command::new("wpctl")
                 .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &arg])
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                let pct_arg = format!("{}%", raw_pct.round() as i32);
+                let _ = Command::new("pactl")
+                    .args(["set-sink-volume", "@DEFAULT_SINK@", &pct_arg])
+                    .status();
+            }
         }
         "mute" => {
-            let _ = Command::new("wpctl")
+            let ok = Command::new("wpctl")
                 .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                let _ = Command::new("pactl")
+                    .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+                    .status();
+            }
         }
         "call_ringing" => {
             let mut paused_any = false;

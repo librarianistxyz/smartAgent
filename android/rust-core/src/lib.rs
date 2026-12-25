@@ -201,8 +201,9 @@ pub extern "system" fn Java_com_delibrarian_app_NativeScanner_nativeBuildJsonPay
 fn probe_tcp_ping(ip: Ipv4Addr, port: u16, timeout_ms: u64) -> Option<String> {
     let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
     let req = format!(
         "GET /ping HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
         ip, port
@@ -281,7 +282,7 @@ fn discover_pc_impl(timeout_ms: jint, local_ip: &str) -> Option<String> {
                         break;
                     }
                     let cand = Ipv4Addr::new(a, b, c, last);
-                    if let Some(res) = probe_tcp_ping(cand, 8787, 250) {
+                    if let Some(res) = probe_tcp_ping(cand, 8787, 450) {
                         *found_c.lock().unwrap() = Some(res);
                         done_c.store(true, Ordering::Relaxed);
                         break;
@@ -342,10 +343,11 @@ fn http_request(
         .next()
         .ok_or_else(|| "no socket addr".to_string())?;
 
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2500))
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(3000))
         .map_err(|e| format!("connect failed: {}", e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(3000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(3000)));
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(4000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(4000)));
 
     let payload = body.unwrap_or("");
     let mut req = format!(
