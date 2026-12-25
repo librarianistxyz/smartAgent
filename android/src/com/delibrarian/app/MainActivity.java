@@ -153,6 +153,8 @@ public class MainActivity extends Activity implements SensorEventListener {
     private static final String KEY_LOCK_SESSION_EXPIRES_MS = "lock_session_expires_ms";
     private static final String KEY_THEME_MODE = "theme_mode";
     private static final long SESSION_DURATION_MS = 7L * 24L * 60L * 60L * 1000L;
+    private static final String STATUS_NOTIF_CHANNEL_ID = "de_librarian_status";
+    private static final int STATUS_NOTIF_ID = 1001;
     private static final int BIO_TCP_PORT = 29422;
     private static final int BIO_UDP_PORT = 29423;
     private static final int BIO_RFCOMM_CH = 22;
@@ -606,6 +608,15 @@ public class MainActivity extends Activity implements SensorEventListener {
         pcScreenContainer.setOnTouchListener((v, event) -> {
             pcGestureDetector.onTouchEvent(event);
             int action = event.getAction() & MotionEvent.ACTION_MASK;
+            if (action == MotionEvent.ACTION_DOWN) {
+                for (android.view.ViewParent p = v.getParent(); p != null; p = p.getParent()) {
+                    p.requestDisallowInterceptTouchEvent(true);
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                for (android.view.ViewParent p = v.getParent(); p != null; p = p.getParent()) {
+                    p.requestDisallowInterceptTouchEvent(false);
+                }
+            }
             int pointers = event.getPointerCount();
             if (pointers >= 3) {
                 if (action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -685,22 +696,19 @@ public class MainActivity extends Activity implements SensorEventListener {
             if (action == MotionEvent.ACTION_DOWN) {
                 pcTouchDownX = event.getX();
                 pcTouchDownY = event.getY();
+                lastTwoFingerY = event.getY();
                 pcDragging = false;
             } else if (action == MotionEvent.ACTION_MOVE && v.getWidth() > 0 && v.getHeight() > 0) {
-                float dx = Math.abs(event.getX() - pcTouchDownX);
-                float dy = Math.abs(event.getY() - pcTouchDownY);
+                float dyFromLast = event.getY() - lastTwoFingerY;
                 float nx = Math.max(0f, Math.min(1f, event.getX() / v.getWidth()));
                 float ny = Math.max(0f, Math.min(1f, event.getY() / v.getHeight()));
-                if (!pcDragging && (dx > 20f || dy > 20f)) {
-                    pcDragging = true;
-                    lastMoveSendMs = System.currentTimeMillis();
-                    sendPcMouse("down", nx, ny);
-                } else if (pcDragging) {
-                    long now = System.currentTimeMillis();
-                    if ((now - lastMoveSendMs) >= 33L) {
-                        lastMoveSendMs = now;
-                        sendPcMouse("move", nx, ny);
-                    }
+                long now = System.currentTimeMillis();
+                // 1-finger vertical swipe scrolls the PC workspace (just like scrolling in Live Terminal)
+                if (Math.abs(dyFromLast) >= 24f && (now - lastScrollSendMs) >= 65L) {
+                    lastTwoFingerY = event.getY();
+                    lastScrollSendMs = now;
+                    pcDragging = false;
+                    sendPcMouse(dyFromLast > 0 ? "scroll_up" : "scroll_down", nx, ny);
                 }
             } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && pcDragging) {
                 pcDragging = false;
@@ -1092,7 +1100,21 @@ public class MainActivity extends Activity implements SensorEventListener {
     }
 
     private void requestNeededPermissions() {
-        if (Build.VERSION.SDK_INT >= 31) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            List<String> needed = new ArrayList<>();
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.CAMERA);
+            }
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+            }
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                needed.add("android.permission.POST_NOTIFICATIONS");
+            }
+            if (!needed.isEmpty()) {
+                requestPermissions(needed.toArray(new String[0]), REQ_PERMISSIONS);
+            }
+        } else if (Build.VERSION.SDK_INT >= 31) {
             if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
                     || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{
@@ -1105,6 +1127,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                 requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_PERMISSIONS);
             }
         }
+        ensureStatusNotifChannel();
+        updateStatusBarNotification("De Librarian", "Starting bridge...");
     }
 
     @Override
@@ -1135,20 +1159,79 @@ public class MainActivity extends Activity implements SensorEventListener {
         runOnUiThread(() -> {
             String host = transport.getHost();
             boolean btOk = transport.getBtClient().isConnected();
+            String notifDetail;
             if (btOk && wifiReachable && host != null && !host.isEmpty()) {
                 statusDot.setBackgroundResource(R.drawable.status_dot_green);
-                statusText.setText("Wi-Fi " + host + " • BT " + safeName(transport.getBtClient().getConnectedName()));
+                notifDetail = "Wi-Fi " + host + " • BT " + safeName(transport.getBtClient().getConnectedName());
+                statusText.setText(notifDetail);
             } else if (wifiReachable && host != null && !host.isEmpty()) {
                 statusDot.setBackgroundResource(R.drawable.status_dot_green);
-                statusText.setText("Wi-Fi → " + host + ":" + transport.getPort());
+                notifDetail = "Wi-Fi → " + host + ":" + transport.getPort();
+                statusText.setText(notifDetail);
             } else if (btOk) {
                 statusDot.setBackgroundResource(R.drawable.status_dot_green);
-                statusText.setText("BT → " + safeName(transport.getBtClient().getConnectedName()));
+                notifDetail = "BT → " + safeName(transport.getBtClient().getConnectedName());
+                statusText.setText(notifDetail);
             } else {
                 statusDot.setBackgroundResource(R.drawable.status_dot_amber);
-                statusText.setText("Searching LAN, Tailscale & BT...");
+                notifDetail = "Searching LAN, Tailscale & BT...";
+                statusText.setText(notifDetail);
             }
+            updateStatusBarNotification("De Librarian", notifDetail);
         });
+    }
+
+    private void ensureStatusNotifChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            android.app.NotificationChannel ch = new android.app.NotificationChannel(
+                    STATUS_NOTIF_CHANNEL_ID,
+                    "De Librarian Connection Status",
+                    android.app.NotificationManager.IMPORTANCE_LOW
+            );
+            ch.setDescription("Shows live PC connection status in the status bar");
+            ch.setShowBadge(false);
+            ch.enableLights(false);
+            ch.enableVibration(false);
+            ch.setSound(null, null);
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    private void updateStatusBarNotification(String title, String text) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            Intent launch = new Intent(this, MainActivity.class);
+            launch.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= android.app.PendingIntent.FLAG_IMMUTABLE;
+            }
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(this, 0, launch, piFlags);
+
+            android.app.Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new android.app.Notification.Builder(this, STATUS_NOTIF_CHANNEL_ID)
+                    : new android.app.Notification.Builder(this);
+
+            builder.setSmallIcon(R.drawable.ic_stat_delibrarian)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setContentIntent(pi)
+                    .setCategory(android.app.Notification.CATEGORY_SERVICE);
+
+            nm.notify(STATUS_NOTIF_ID, builder.build());
+        } catch (Exception ignored) {
+        }
     }
 
     private void registerNetworkWatcher() {
