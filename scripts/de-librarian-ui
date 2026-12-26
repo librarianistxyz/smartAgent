@@ -1,0 +1,1034 @@
+#!/usr/bin/python3
+"""De Librarian — Standalone Native GTK3 Desktop App (Light Mode, APK-styled)."""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import urllib.request
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+
+DAEMON_PORT = int(os.environ.get("DE_LIBRARIAN_PORT", "8787"))
+DAEMON_BASE = f"http://127.0.0.1:{DAEMON_PORT}"
+ICON_PATH = "/usr/share/icons/hicolor/256x256/apps/de-librarian.png"
+
+APP_CSS = b"""
+window, .app-bg {
+    background-color: #F8FAFC;
+    color: #0F172A;
+}
+.header-bar {
+    background-color: #FFFFFF;
+    border-bottom: 1px solid #E2E8F0;
+    padding: 10px 14px;
+}
+.sidebar {
+    background-color: #FFFFFF;
+    border-right: 1px solid #E2E8F0;
+    padding: 12px;
+}
+.title-lbl {
+    font-size: 18px;
+    font-weight: 700;
+    color: #0F172A;
+}
+.hero-title {
+    font-size: 28px;
+    font-weight: 700;
+    color: #0F172A;
+}
+.hero-sub {
+    font-size: 12px;
+    letter-spacing: 1px;
+    color: #64748B;
+}
+.sub-lbl {
+    font-size: 12px;
+    color: #64748B;
+}
+.media-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: #0F172A;
+}
+.section-lbl {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.9px;
+    color: #2563EB;
+}
+.section-muted {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.9px;
+    color: #64748B;
+}
+.card {
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 16px;
+    padding: 16px;
+}
+.file-row {
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 10px;
+    padding: 8px 10px;
+}
+.pill {
+    background-color: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 24px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+.pill-ok {
+    color: #059669;
+    background-color: #ECFDF5;
+    border-color: #A7F3D0;
+}
+.pill-off {
+    color: #DC2626;
+    background-color: #FEF2F2;
+    border-color: #FECACA;
+}
+.qr-frame {
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 14px;
+    padding: 12px;
+}
+.uri-box {
+    background-color: #F1F5F9;
+    border: 1px solid #E2E8F0;
+    border-radius: 10px;
+    padding: 9px 10px;
+    color: #334155;
+    font-family: monospace;
+    font-size: 11px;
+}
+.info-row {
+    color: #334155;
+    font-size: 12px;
+}
+entry {
+    background-color: #F8FAFC;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 12px;
+    padding: 9px 12px;
+    font-size: 13px;
+}
+entry:focus {
+    border-color: #2563EB;
+}
+button.btn-primary {
+    background-image: none;
+    background-color: #2563EB;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 12px;
+    padding: 9px 14px;
+    font-weight: 600;
+    font-size: 12px;
+}
+button.btn-primary:hover {
+    background-color: #1D4ED8;
+}
+button.btn-primary:disabled {
+    background-color: #93C5FD;
+    color: #FFFFFF;
+}
+button.btn-sec {
+    background-image: none;
+    background-color: #F1F5F9;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 12px;
+    padding: 9px 14px;
+    font-weight: 600;
+    font-size: 12px;
+}
+button.btn-sec:hover {
+    background-color: #E2E8F0;
+}
+button.btn-danger {
+    background-image: none;
+    background-color: #FEF2F2;
+    color: #DC2626;
+    border: 1px solid #FECACA;
+    border-radius: 12px;
+    padding: 8px 12px;
+    font-weight: 600;
+    font-size: 12px;
+}
+button.btn-danger:hover {
+    background-color: #FEE2E2;
+}
+button.side-btn {
+    background-image: none;
+    background-color: #F8FAFC;
+    color: #334155;
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-weight: 600;
+    font-size: 13px;
+}
+button.side-btn:hover {
+    background-color: #F1F5F9;
+}
+button.side-btn-active {
+    background-image: none;
+    background-color: #EFF6FF;
+    color: #2563EB;
+    border: 1px solid #BFDBFE;
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-weight: 700;
+    font-size: 13px;
+}
+button.toggle-btn {
+    background-image: none;
+    background-color: #F1F5F9;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 10px;
+    padding: 6px 11px;
+    font-weight: 700;
+    font-size: 14px;
+}
+textview, textview text {
+    background-color: #0F172A;
+    color: #E2E8F0;
+    font-family: monospace;
+    font-size: 11px;
+}
+.log-scroll {
+    border: 1px solid #CBD5E1;
+    border-radius: 12px;
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python QR encoder (Byte mode, ECC-L, Versions 1..10)
+# ---------------------------------------------------------------------------
+_QR_CAP_L = {
+    1: (19, 7, 1, 19, 0, 0),
+    2: (34, 10, 1, 34, 0, 0),
+    3: (55, 15, 1, 55, 0, 0),
+    4: (80, 20, 1, 80, 0, 0),
+    5: (108, 26, 1, 108, 0, 0),
+    6: (136, 18, 2, 68, 0, 0),
+    7: (156, 20, 2, 78, 0, 0),
+    8: (194, 24, 2, 97, 0, 0),
+    9: (232, 30, 2, 116, 0, 0),
+    10: (274, 18, 2, 68, 2, 69),
+}
+_QR_ALIGN = {
+    1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30],
+    6: [6, 34], 7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+}
+
+
+def _gf_init():
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    return exp, log
+
+
+_GF_EXP, _GF_LOG = _gf_init()
+
+
+def _gf_mul(a, b):
+    return 0 if (a == 0 or b == 0) else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_gen_poly(deg):
+    g = [1]
+    for i in range(deg):
+        nxt = [0] * (len(g) + 1)
+        a = _GF_EXP[i]
+        for j, c in enumerate(g):
+            nxt[j] ^= c
+            nxt[j + 1] ^= _gf_mul(c, a)
+        g = nxt
+    return g
+
+
+def _rs_encode(data, ecc_len):
+    gen = _rs_gen_poly(ecc_len)
+    res = list(data) + [0] * ecc_len
+    for i in range(len(data)):
+        coef = res[i]
+        if coef != 0:
+            for j in range(1, len(gen)):
+                res[i + j] ^= _gf_mul(gen[j], coef)
+    return res[len(data):]
+
+
+def _qr_matrix(text: str):
+    raw = text.encode("utf-8")
+    ver = None
+    for v in range(1, 11):
+        total_dc = _QR_CAP_L[v][0]
+        hdr_bits = 4 + (8 if v <= 9 else 16)
+        if hdr_bits + len(raw) * 8 <= total_dc * 8:
+            ver = v
+            break
+    if ver is None:
+        return None
+
+    total_dc, ecc_per_blk, g1_blks, g1_dc, g2_blks, g2_dc = _QR_CAP_L[ver]
+    bits = []
+
+    def push(val, n):
+        for i in range(n - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    push(0b0100, 4)
+    push(len(raw), 8 if ver <= 9 else 16)
+    for b in raw:
+        push(b, 8)
+    for _ in range(min(4, total_dc * 8 - len(bits))):
+        bits.append(0)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    pad_bytes = [0xEC, 0x11]
+    pi = 0
+    while len(bits) < total_dc * 8:
+        push(pad_bytes[pi % 2], 8)
+        pi += 1
+
+    codewords = [sum(bits[i + j] << (7 - j) for j in range(8)) for i in range(0, len(bits), 8)]
+    data_blocks, ecc_blocks = [], []
+    idx = 0
+    for _ in range(g1_blks):
+        blk = codewords[idx:idx + g1_dc]
+        idx += g1_dc
+        data_blocks.append(blk)
+        ecc_blocks.append(_rs_encode(blk, ecc_per_blk))
+    for _ in range(g2_blks):
+        blk = codewords[idx:idx + g2_dc]
+        idx += g2_dc
+        data_blocks.append(blk)
+        ecc_blocks.append(_rs_encode(blk, ecc_per_blk))
+
+    stream = []
+    max_dc = max(len(b) for b in data_blocks)
+    for i in range(max_dc):
+        for b in data_blocks:
+            if i < len(b):
+                stream.append(b[i])
+    for i in range(ecc_per_blk):
+        for b in ecc_blocks:
+            stream.append(b[i])
+
+    size = ver * 4 + 17
+    mat = [[None] * size for _ in range(size)]
+    func = [[False] * size for _ in range(size)]
+
+    def set_mod(r, c, v, is_func=True):
+        if 0 <= r < size and 0 <= c < size:
+            mat[r][c] = 1 if v else 0
+            if is_func:
+                func[r][c] = True
+
+    def finder(r0, c0):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = r0 + dr, c0 + dc
+                if 0 <= r < size and 0 <= c < size:
+                    in_outer = (0 <= dr <= 6 and 0 <= dc <= 6)
+                    in_ring = in_outer and (dr in (0, 6) or dc in (0, 6))
+                    in_core = (2 <= dr <= 4 and 2 <= dc <= 4)
+                    set_mod(r, c, in_ring or in_core, True)
+
+    finder(0, 0)
+    finder(0, size - 7)
+    finder(size - 7, 0)
+
+    for r in _QR_ALIGN[ver]:
+        for c in _QR_ALIGN[ver]:
+            if func[r][c]:
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    set_mod(r + dr, c + dc, max(abs(dr), abs(dc)) != 1, True)
+
+    for i in range(8, size - 8):
+        set_mod(6, i, i % 2 == 0, True)
+        set_mod(i, 6, i % 2 == 0, True)
+    set_mod(size - 8, 8, 1, True)
+
+    for i in range(9):
+        if i != 6:
+            func[8][i] = True
+            func[i][8] = True
+    for i in range(8):
+        func[8][size - 1 - i] = True
+        func[size - 1 - i][8] = True
+    if ver >= 7:
+        for i in range(6):
+            for j in range(3):
+                func[i][size - 11 + j] = True
+                func[size - 11 + j][i] = True
+
+    bit_stream = []
+    for byte in stream:
+        for i in range(7, -1, -1):
+            bit_stream.append((byte >> i) & 1)
+
+    bi = 0
+    up = True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if up else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                c = col + dc
+                if not func[r][c]:
+                    bit = bit_stream[bi] if bi < len(bit_stream) else 0
+                    bi += 1
+                    if (r + c) % 2 == 0:
+                        bit ^= 1
+                    mat[r][c] = bit
+        up = not up
+        col -= 2
+
+    fmt = 0x77C4
+    for i in range(6):
+        b = (fmt >> (14 - i)) & 1
+        mat[8][i] = b
+        mat[size - 1 - i][8] = b
+    mat[8][7] = (fmt >> 8) & 1
+    mat[8][8] = (fmt >> 7) & 1
+    mat[7][8] = (fmt >> 6) & 1
+    for i in range(6):
+        mat[5 - i][8] = (fmt >> (5 - i)) & 1
+    for i in range(8):
+        mat[8][size - 8 + i] = (fmt >> (7 - i)) & 1
+    mat[size - 7][8] = (fmt >> 8) & 1
+
+    if ver >= 7:
+        rem = ver << 12
+        for i in range(5, -1, -1):
+            if rem & (1 << (i + 12)):
+                rem ^= 0x1F25 << i
+        vinfo = (ver << 12) | rem
+        for i in range(18):
+            b = (vinfo >> i) & 1
+            r, c = i // 3, size - 11 + (i % 3)
+            mat[r][c] = b
+            mat[c][r] = b
+
+    return mat
+
+
+def qr_pixbuf(uri: str, target_px: int = 186):
+    if shutil.which("qrencode"):
+        fd, tmp = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            p = subprocess.run(
+                ["qrencode", "-t", "PNG", "-s", "6", "-m", "2", "-o", tmp, uri],
+                capture_output=True,
+                timeout=5,
+            )
+            if p.returncode == 0:
+                return GdkPixbuf.Pixbuf.new_from_file_at_scale(tmp, target_px, target_px, True)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    mat = _qr_matrix(uri)
+    if not mat:
+        return None
+    n = len(mat)
+    border = 2
+    full = n + border * 2
+    scale = max(3, target_px // full)
+    img_px = full * scale
+    buf = bytearray(img_px * img_px * 3)
+    buf[:] = b"\xff" * len(buf)
+    for r in range(n):
+        for c in range(n):
+            if mat[r][c]:
+                y0 = (r + border) * scale
+                x0 = (c + border) * scale
+                for dy in range(scale):
+                    row_off = ((y0 + dy) * img_px + x0) * 3
+                    buf[row_off:row_off + scale * 3] = b"\x00" * (scale * 3)
+    return GdkPixbuf.Pixbuf.new_from_data(
+        bytes(buf), GdkPixbuf.Colorspace.RGB, False, 8, img_px, img_px, img_px * 3
+    )
+
+
+def format_bytes(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+# ---------------------------------------------------------------------------
+# Daemon HTTP helpers
+# ---------------------------------------------------------------------------
+def daemon_get(path: str, token: str = ""):
+    req = urllib.request.Request(DAEMON_BASE + path)
+    if token:
+        req.add_header("X-Scanner-Token", token)
+    with urllib.request.urlopen(req, timeout=2.5) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def daemon_post(path: str, body: dict, token: str = ""):
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        DAEMON_BASE + path,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    if token:
+        req.add_header("X-Scanner-Token", token)
+    with urllib.request.urlopen(req, timeout=3.0) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def is_autostart_enabled() -> bool:
+    if not shutil.which("systemctl"):
+        return False
+    p = subprocess.run(
+        ["systemctl", "--user", "is-enabled", "de-librarian.service"],
+        capture_output=True,
+        text=True,
+    )
+    return p.returncode == 0
+
+
+class DeLibrarianWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="De Librarian")
+        self.set_default_size(760, 640)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        if os.path.exists(ICON_PATH):
+            try:
+                self.set_icon_from_file(ICON_PATH)
+            except Exception:
+                pass
+
+        self.current_uri = ""
+        self.current_token = ""
+        self.selected_files = []
+        self._updating_autostart = False
+        self.side_buttons = {}
+
+        settings = Gtk.Settings.get_default()
+        if settings:
+            settings.set_property("gtk-application-prefer-dark-theme", False)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(APP_CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.get_style_context().add_class("app-bg")
+        self.add(outer)
+
+        # Top Header Bar with Side-Panel Toggle + Brand + Status Pill
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        header.get_style_context().add_class("header-bar")
+
+        self.btn_toggle_side = Gtk.Button(label="☰")
+        self.btn_toggle_side.get_style_context().add_class("toggle-btn")
+        self.btn_toggle_side.set_tooltip_text("Show / Hide Side Panel")
+        self.btn_toggle_side.connect("clicked", self._toggle_sidebar)
+        header.pack_start(self.btn_toggle_side, False, False, 0)
+
+        if os.path.exists(ICON_PATH):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(ICON_PATH, 34, 34, True)
+                header.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+            except Exception:
+                pass
+
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        lbl_title = Gtk.Label(label="De Librarian", xalign=0)
+        lbl_title.get_style_context().add_class("title-lbl")
+        lbl_sub = Gtk.Label(label="Local PC Bridge", xalign=0)
+        lbl_sub.get_style_context().add_class("sub-lbl")
+        title_box.pack_start(lbl_title, False, False, 0)
+        title_box.pack_start(lbl_sub, False, False, 0)
+        header.pack_start(title_box, True, True, 0)
+
+        self.status_pill = Gtk.Label(label="● Checking...")
+        self.status_pill.get_style_context().add_class("pill")
+        self.status_pill.get_style_context().add_class("pill-off")
+        header.pack_end(self.status_pill, False, False, 0)
+        outer.pack_start(header, False, False, 0)
+
+        # Body: Collapsible Left Side Panel + Main Content Stack
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        outer.pack_start(body, True, True, 0)
+
+        self.sidebar = self._build_sidebar()
+        body.pack_start(self.sidebar, False, False, 0)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(140)
+        self.stack.set_margin_start(18)
+        self.stack.set_margin_end(18)
+        self.stack.set_margin_top(18)
+        self.stack.set_margin_bottom(18)
+
+        self.stack.add_named(self._build_home_tab(), "home")
+        self.stack.add_named(self._build_send_tab(), "send")
+        self.stack.add_named(self._build_pair_tab(), "pair")
+        self.stack.add_named(self._build_daemon_tab(), "daemon")
+        body.pack_start(self.stack, True, True, 0)
+
+        self._select_tab("home")
+        self.refresh_all(rotate=False)
+        GLib.timeout_add_seconds(5, self._periodic_poll)
+
+    def _build_sidebar(self):
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        side.get_style_context().add_class("sidebar")
+        side.set_size_request(215, -1)
+
+        sec = Gtk.Label(label="TOOLS & NAVIGATION", xalign=0)
+        sec.get_style_context().add_class("section-lbl")
+        side.pack_start(sec, False, False, 2)
+
+        for key, label in [
+            ("home", "Home"),
+            ("send", "Send Files"),
+            ("pair", "QR Pairing"),
+            ("daemon", "Daemon & Logs"),
+        ]:
+            b = Gtk.Button(label=label)
+            b.set_alignment(0.0, 0.5)
+            b.connect("clicked", lambda *_, k=key: self._select_tab(k))
+            side.pack_start(b, False, False, 0)
+            self.side_buttons[key] = b
+
+        side.pack_start(Gtk.Box(), True, True, 0)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        side.pack_start(sep, False, False, 4)
+
+        auto_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        auto_lbl = Gtk.Label(label="Auto-start", xalign=0)
+        auto_lbl.get_style_context().add_class("info-row")
+        self.autostart_switch = Gtk.Switch()
+        self._updating_autostart = True
+        self.autostart_switch.set_active(is_autostart_enabled())
+        self._updating_autostart = False
+        self.autostart_switch.connect("notify::active", self._on_autostart_toggled)
+        auto_row.pack_start(auto_lbl, True, True, 0)
+        auto_row.pack_end(self.autostart_switch, False, False, 0)
+        side.pack_start(auto_row, False, False, 0)
+
+        ctl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ctl_row.pack_start(self._make_btn("Restart", "primary", self._on_restart), True, True, 0)
+        ctl_row.pack_start(self._make_btn("Stop", "danger", self._on_stop), True, True, 0)
+        side.pack_start(ctl_row, False, False, 0)
+        return side
+
+    def _toggle_sidebar(self, *_):
+        vis = self.sidebar.get_visible()
+        self.sidebar.set_visible(not vis)
+
+    def _select_tab(self, key: str):
+        self.stack.set_visible_child_name(key)
+        for k, b in self.side_buttons.items():
+            ctx = b.get_style_context()
+            ctx.remove_class("side-btn")
+            ctx.remove_class("side-btn-active")
+            ctx.add_class("side-btn-active" if k == key else "side-btn")
+
+    def _make_card(self, title: str, muted=False):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.get_style_context().add_class("card")
+        sec = Gtk.Label(label=title.upper(), xalign=0)
+        sec.get_style_context().add_class("section-muted" if muted else "section-lbl")
+        box.pack_start(sec, False, False, 0)
+        return box
+
+    def _make_btn(self, label: str, style="sec", cb=None):
+        btn = Gtk.Button(label=label)
+        cls = "btn-primary" if style == "primary" else ("btn-danger" if style == "danger" else "btn-sec")
+        btn.get_style_context().add_class(cls)
+        if cb:
+            btn.connect("clicked", cb)
+        return btn
+
+    # 1. HOME TAB — Clean centered branding
+    def _build_home_tab(self):
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        brand_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        brand_box.set_valign(Gtk.Align.CENTER)
+        brand_box.set_halign(Gtk.Align.CENTER)
+        hero = Gtk.Label(label="De Librarian")
+        hero.get_style_context().add_class("hero-title")
+        sub = Gtk.Label(label="powered by librarianist")
+        sub.get_style_context().add_class("hero-sub")
+        brand_box.pack_start(hero, False, False, 0)
+        brand_box.pack_start(sub, False, False, 0)
+        vbox.pack_start(brand_box, True, True, 0)
+        return vbox
+
+    # 2. SEND FILES TAB — Select files, list all selected files, and Send when clicked
+    def _build_send_tab(self):
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        file_card = self._make_card("Send Files to Phone")
+        top_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top_btns.pack_start(self._make_btn("+ Select Files", "sec", self._on_pick_files), True, True, 0)
+        top_btns.pack_start(self._make_btn("Clear List", "sec", self._on_clear_files), False, False, 0)
+        top_btns.pack_start(self._make_btn("Open Received", "sec", self._on_open_downloads), False, False, 0)
+        file_card.pack_start(top_btns, False, False, 0)
+
+        self.files_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        file_card.pack_start(self.files_list_box, False, False, 0)
+
+        self.btn_send_selected = self._make_btn("Send Selected Files", "primary", self._on_send_selected_files)
+        self.btn_send_selected.set_sensitive(False)
+        file_card.pack_start(self.btn_send_selected, False, False, 2)
+
+        self.send_status_lbl = Gtk.Label(label="Select files above, then click Send when ready.", xalign=0)
+        self.send_status_lbl.set_line_wrap(True)
+        self.send_status_lbl.get_style_context().add_class("sub-lbl")
+        file_card.pack_start(self.send_status_lbl, False, False, 0)
+        vbox.pack_start(file_card, False, False, 0)
+
+        clip_card = self._make_card("Push Text / Clipboard to Phone")
+        self.clip_entry = Gtk.Entry()
+        self.clip_entry.set_placeholder_text("Type or paste text to send to phone...")
+        clip_card.pack_start(self.clip_entry, False, False, 0)
+        clip_card.pack_start(self._make_btn("Send to Phone Clipboard", "primary", self._on_push_clip), False, False, 0)
+        vbox.pack_start(clip_card, False, False, 0)
+
+        self._render_selected_files()
+        scroll.add(vbox)
+        return scroll
+
+    # 3. QR PAIRING TAB
+    def _build_pair_tab(self):
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        qr_card = self._make_card("Pair Android Phone (QR)")
+
+        qr_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        qr_wrap.get_style_context().add_class("qr-frame")
+        qr_wrap.set_halign(Gtk.Align.CENTER)
+        self.qr_image = Gtk.Image()
+        self.qr_fallback = Gtk.Label(label="Loading QR code...")
+        self.qr_fallback.set_line_wrap(True)
+        self.qr_fallback.set_max_width_chars(26)
+        qr_wrap.pack_start(self.qr_image, False, False, 0)
+        qr_wrap.pack_start(self.qr_fallback, False, False, 0)
+        qr_card.pack_start(qr_wrap, False, False, 0)
+
+        pair_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pair_btns.pack_start(self._make_btn("Copy URI", "primary", self._on_copy_uri), True, True, 0)
+        pair_btns.pack_start(self._make_btn("Rotate Token", "sec", lambda *_: self.refresh_all(rotate=True)), True, True, 0)
+        qr_card.pack_start(pair_btns, False, False, 0)
+
+        self.toast_lbl = Gtk.Label(label="", xalign=0)
+        self.toast_lbl.get_style_context().add_class("sub-lbl")
+        qr_card.pack_start(self.toast_lbl, False, False, 0)
+        scroll.add(qr_card)
+        return scroll
+
+    # 4. DAEMON & LOGS TAB
+    def _build_daemon_tab(self):
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        info_card = self._make_card("PC Daemon Status")
+        self.meta_lbl = Gtk.Label(label="Connecting to daemon...", xalign=0)
+        self.meta_lbl.set_line_wrap(True)
+        self.meta_lbl.get_style_context().add_class("info-row")
+        info_card.pack_start(self.meta_lbl, False, False, 0)
+        vbox.pack_start(info_card, False, False, 0)
+
+        log_card = self._make_card("Recent Daemon Logs")
+        sw = Gtk.ScrolledWindow()
+        sw.get_style_context().add_class("log-scroll")
+        self.log_view = Gtk.TextView()
+        self.log_view.set_editable(False)
+        self.log_view.set_cursor_visible(False)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.log_view.set_left_margin(10)
+        self.log_view.set_right_margin(10)
+        self.log_view.set_top_margin(10)
+        self.log_view.set_bottom_margin(10)
+        sw.add(self.log_view)
+        log_card.pack_start(sw, True, True, 0)
+        log_card.pack_start(self._make_btn("Refresh Logs", "sec", lambda *_: self._load_logs_async()), False, False, 0)
+        vbox.pack_start(log_card, True, True, 0)
+        return vbox
+
+    def _set_toast(self, msg: str):
+        GLib.idle_add(self.toast_lbl.set_text, msg)
+
+    def _periodic_poll(self):
+        threading.Thread(target=self._poll_status, daemon=True).start()
+        return True
+
+    def refresh_all(self, rotate=False):
+        def worker():
+            self._poll_status()
+            self._fetch_pair(rotate)
+            self._fetch_logs()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll_status(self):
+        try:
+            d = daemon_get("/ping")
+            auth = "Token Required" if d.get("paired") else "Unpaired"
+            disp = d.get("display_server", "x11").upper()
+            meta = (
+                f"Host: {d.get('hostname')}   •   v{d.get('version', '0.1.0')}\n"
+                f"Display: {disp}   •   Auth: {auth}\n"
+                f"HTTP Port: {d.get('port')}   •   BT Channel: {d.get('bt_channel')}"
+            )
+            GLib.idle_add(self._apply_status, True, meta)
+        except Exception:
+            GLib.idle_add(self._apply_status, False, "Daemon is offline. Click 'Restart' in the side panel.")
+
+    def _apply_status(self, ok: bool, meta: str):
+        ctx = self.status_pill.get_style_context()
+        if ok:
+            self.status_pill.set_text("● Running")
+            ctx.remove_class("pill-off")
+            ctx.add_class("pill-ok")
+        else:
+            self.status_pill.set_text("● Offline")
+            ctx.remove_class("pill-ok")
+            ctx.add_class("pill-off")
+        self.meta_lbl.set_text(meta)
+
+    def _fetch_pair(self, rotate=False):
+        try:
+            d = daemon_get("/pair/local?rotate=1" if rotate else "/pair/local")
+            uri = d.get("uri", "")
+            tok = d.get("token", "")
+            self.current_uri = uri
+            self.current_token = tok
+            pb = qr_pixbuf(uri, 186) if uri else None
+            GLib.idle_add(self._apply_pair, uri, pb, "Token rotated ✓" if rotate else "")
+        except Exception as e:
+            GLib.idle_add(self._apply_pair, "", None, f"Daemon unavailable: {e}")
+
+    def _apply_pair(self, uri: str, pb, msg: str):
+        if pb is not None:
+            self.qr_image.set_from_pixbuf(pb)
+            self.qr_image.show()
+            self.qr_fallback.hide()
+        else:
+            self.qr_image.hide()
+            self.qr_fallback.set_text("Start daemon to render QR code")
+            self.qr_fallback.show()
+        if msg:
+            self.toast_lbl.set_text(msg)
+
+    def _load_logs_async(self):
+        threading.Thread(target=self._fetch_logs, daemon=True).start()
+
+    def _fetch_logs(self):
+        try:
+            p = subprocess.run(
+                ["journalctl", "--user", "-u", "de-librarian.service", "-n", "50", "--no-pager"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            txt = p.stdout or p.stderr or "(no logs)"
+        except Exception as e:
+            txt = str(e)
+        GLib.idle_add(lambda t=txt: self.log_view.get_buffer().set_text(t))
+
+    def _on_autostart_toggled(self, switch, _pspec):
+        if self._updating_autostart:
+            return
+        enable = switch.get_active()
+
+        def worker():
+            if shutil.which("systemctl"):
+                cmd = ["systemctl", "--user", "enable" if enable else "disable", "de-librarian.service"]
+                subprocess.run(cmd, capture_output=True)
+                if enable and shutil.which("loginctl"):
+                    subprocess.run(["loginctl", "enable-linger", os.environ.get("USER", "")], capture_output=True)
+            self._set_toast("Auto-start enabled ✓" if enable else "Auto-start disabled")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_copy_uri(self, *_):
+        if not self.current_uri:
+            return
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        cb.set_text(self.current_uri, -1)
+        cb.store()
+        self.toast_lbl.set_text("Pairing URI copied ✓")
+
+    def _on_restart(self, *_):
+        if shutil.which("systemctl"):
+            subprocess.Popen(["systemctl", "--user", "restart", "de-librarian.service"])
+        elif shutil.which("de-librarian-daemon"):
+            subprocess.Popen(["de-librarian-daemon"], start_new_session=True)
+        self.toast_lbl.set_text("Starting daemon...")
+        GLib.timeout_add(900, lambda: (self.refresh_all(rotate=False), False)[1])
+
+    def _on_stop(self, *_):
+        if shutil.which("systemctl"):
+            subprocess.Popen(["systemctl", "--user", "stop", "de-librarian.service"])
+        else:
+            subprocess.Popen(["pkill", "-x", "de-librarian-daemon"])
+        self.toast_lbl.set_text("Daemon stopped")
+        GLib.timeout_add(600, lambda: (self._poll_status(), False)[1])
+
+    def _on_pick_files(self, *_):
+        dlg = Gtk.FileChooserDialog(
+            title="Select files to send to phone",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.set_select_multiple(True)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Add Selected", Gtk.ResponseType.OK)
+        resp = dlg.run()
+        paths = dlg.get_filenames() if resp == Gtk.ResponseType.OK else []
+        dlg.destroy()
+        if not paths:
+            return
+        for p in paths:
+            if p not in self.selected_files and os.path.isfile(p):
+                self.selected_files.append(p)
+        self._render_selected_files()
+
+    def _on_clear_files(self, *_):
+        self.selected_files.clear()
+        self._render_selected_files()
+        self.send_status_lbl.set_text("File list cleared.")
+
+    def _remove_selected_file(self, path: str):
+        if path in self.selected_files:
+            self.selected_files.remove(path)
+        self._render_selected_files()
+
+    def _render_selected_files(self):
+        for child in self.files_list_box.get_children():
+            self.files_list_box.remove(child)
+        if not self.selected_files:
+            empty = Gtk.Label(label="No files selected yet.", xalign=0)
+            empty.get_style_context().add_class("sub-lbl")
+            self.files_list_box.pack_start(empty, False, False, 2)
+            self.btn_send_selected.set_label("Send Selected Files")
+            self.btn_send_selected.set_sensitive(False)
+        else:
+            for p in self.selected_files:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                row.get_style_context().add_class("file-row")
+                size_str = format_bytes(os.path.getsize(p)) if os.path.exists(p) else "?"
+                lbl = Gtk.Label(label=f"{os.path.basename(p)}  ({size_str})", xalign=0)
+                lbl.set_ellipsize(3)
+                lbl.get_style_context().add_class("info-row")
+                rm = self._make_btn("✕", "danger", lambda *_, path=p: self._remove_selected_file(path))
+                row.pack_start(lbl, True, True, 0)
+                row.pack_end(rm, False, False, 0)
+                self.files_list_box.pack_start(row, False, False, 0)
+            n = len(self.selected_files)
+            self.btn_send_selected.set_label(f"Send {n} File{'s' if n != 1 else ''} Now")
+            self.btn_send_selected.set_sensitive(True)
+            self.send_status_lbl.set_text(f"{n} file{'s' if n != 1 else ''} ready to send.")
+        self.files_list_box.show_all()
+
+    def _on_send_selected_files(self, *_):
+        if not self.selected_files:
+            return
+        files = list(self.selected_files)
+        self.btn_send_selected.set_sensitive(False)
+        self.send_status_lbl.set_text(f"Sending {len(files)} file(s)...")
+
+        def worker():
+            ok_count = 0
+            last_err = ""
+            for p in files:
+                try:
+                    daemon_post("/pc-send", {"path": p}, token=self.current_token)
+                    ok_count += 1
+                except Exception as e:
+                    last_err = str(e)
+            def finish():
+                if ok_count == len(files):
+                    self.selected_files.clear()
+                    self._render_selected_files()
+                    self.send_status_lbl.set_text(f"Sent {ok_count}/{len(files)} file(s) to phone ✓")
+                else:
+                    self._render_selected_files()
+                    self.send_status_lbl.set_text(f"Sent {ok_count}/{len(files)} — {last_err}")
+            GLib.idle_add(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_push_clip(self, *_):
+        txt = self.clip_entry.get_text().strip()
+        if not txt:
+            return
+        self.clip_entry.set_text("")
+
+        def worker():
+            try:
+                daemon_post("/clipboard", {"text": txt}, token=self.current_token)
+                GLib.idle_add(self.send_status_lbl.set_text, "Pushed text to phone clipboard ✓")
+            except Exception as e:
+                GLib.idle_add(self.send_status_lbl.set_text, f"Clipboard push failed: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_open_downloads(self, *_):
+        dl = os.path.expanduser("~/Downloads/DeLibrarian")
+        os.makedirs(dl, exist_ok=True)
+        subprocess.Popen(["xdg-open", dl])
+
+
+def main():
+    win = DeLibrarianWindow()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

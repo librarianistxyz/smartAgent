@@ -152,6 +152,8 @@ public class MainActivity extends Activity implements SensorEventListener {
     private static final String KEY_LOCK_FP_ENABLED = "lock_fp_enabled";
     private static final String KEY_LOCK_SESSION_EXPIRES_MS = "lock_session_expires_ms";
     private static final String KEY_THEME_MODE = "theme_mode";
+    private static final String KEY_TOKEN = "pc_token";
+    private static final String KEY_SAVED_PCS = "saved_pcs_json";
     private static final long SESSION_DURATION_MS = 7L * 24L * 60L * 60L * 1000L;
     private static final String STATUS_NOTIF_CHANNEL_ID = "de_librarian_status";
     private static final int STATUS_NOTIF_ID = 1001;
@@ -257,6 +259,8 @@ public class MainActivity extends Activity implements SensorEventListener {
     private TextView settingsSessionStatus;
     private Switch switchSettingsFp;
     private Button btnThemeSystem, btnThemeLight, btnThemeDark;
+    private LinearLayout savedPcsContainer;
+    private LinearLayout macrosContainer;
     private boolean livePcOpen = false;
     private boolean pcTrackpadMode = false;
     private boolean pcRightClickNext = false;
@@ -557,6 +561,8 @@ public class MainActivity extends Activity implements SensorEventListener {
             sendPcWake(pw);
         });
         initSettingsDropdown();
+        transport.setToken(prefs.getString(KEY_TOKEN, ""));
+        initMultiPcAndMacros();
         pcVScroll.setOnTouchListener((v, event) -> {
             v.getParent().requestDisallowInterceptTouchEvent(true);
             if ((event.getAction() & MotionEvent.ACTION_MASK) == MotionEvent.ACTION_UP) {
@@ -703,7 +709,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                 float nx = Math.max(0f, Math.min(1f, event.getX() / v.getWidth()));
                 float ny = Math.max(0f, Math.min(1f, event.getY() / v.getHeight()));
                 long now = System.currentTimeMillis();
-                // 1-finger vertical swipe scrolls the PC workspace (just like scrolling in Live Terminal)
+                // 1-finger vertical swipe scrolls the PC workspace (just like scrolling in Live
+                // Terminal)
                 if (Math.abs(dyFromLast) >= 24f && (now - lastScrollSendMs) >= 65L) {
                     lastTwoFingerY = event.getY();
                     lastScrollSendMs = now;
@@ -996,6 +1003,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             try {
                 URL url = new URL("http://" + host + ":" + port + "/inbox");
                 conn = (HttpURLConnection) url.openConnection();
+                attachTokenHeader(conn);
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(1500);
                 conn.setReadTimeout(2500);
@@ -1036,6 +1044,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         try {
             URL url = new URL("http://" + host + ":" + port + "/inbox/file?id=" + id);
             conn = (HttpURLConnection) url.openConnection();
+            attachTokenHeader(conn);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(3000);
             conn.setReadTimeout(60000);
@@ -1089,6 +1098,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         try {
             URL url = new URL("http://" + host + ":" + port + "/inbox/ack?id=" + id);
             conn = (HttpURLConnection) url.openConnection();
+            attachTokenHeader(conn);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(1500);
             conn.setReadTimeout(2000);
@@ -1155,42 +1165,58 @@ public class MainActivity extends Activity implements SensorEventListener {
         refreshStatusBanner();
     }
 
+    private boolean isTailscaleHost(String host) {
+        if (host == null || host.isEmpty())
+            return false;
+        String tsOnly = extractHostOnly(tailscaleHost);
+        return (!tsOnly.isEmpty() && host.equals(tsOnly)) || host.startsWith("100.");
+    }
+
+    private String formatNotifStatus(boolean netOk, boolean isTs, boolean btOk) {
+        if (netOk && btOk) {
+            return isTs ? "Connected • Tailscale & BT" : "Connected • Wi-Fi & BT";
+        } else if (netOk) {
+            return isTs ? "Connected • Tailscale" : "Connected • Wi-Fi";
+        } else if (btOk) {
+            return "Connected • BT";
+        }
+        return "Searching Wi-Fi, Tailscale & BT...";
+    }
+
     private void refreshStatusBanner() {
         runOnUiThread(() -> {
             String host = transport.getHost();
             boolean btOk = transport.getBtClient().isConnected();
-            String notifDetail;
-            if (btOk && wifiReachable && host != null && !host.isEmpty()) {
+            boolean netOk = wifiReachable && host != null && !host.isEmpty();
+            boolean isTs = netOk && isTailscaleHost(host);
+            if (btOk && netOk) {
                 statusDot.setBackgroundResource(R.drawable.status_dot_green);
-                notifDetail = "Wi-Fi " + host + " • BT " + safeName(transport.getBtClient().getConnectedName());
-                statusText.setText(notifDetail);
-            } else if (wifiReachable && host != null && !host.isEmpty()) {
+                statusText.setText((isTs ? "Tailscale " : "Wi-Fi ") + host + " • BT "
+                        + safeName(transport.getBtClient().getConnectedName()));
+            } else if (netOk) {
                 statusDot.setBackgroundResource(R.drawable.status_dot_green);
-                notifDetail = "Wi-Fi → " + host + ":" + transport.getPort();
-                statusText.setText(notifDetail);
+                statusText.setText((isTs ? "Tailscale → " : "Wi-Fi → ") + host + ":" + transport.getPort());
             } else if (btOk) {
                 statusDot.setBackgroundResource(R.drawable.status_dot_green);
-                notifDetail = "BT → " + safeName(transport.getBtClient().getConnectedName());
-                statusText.setText(notifDetail);
+                statusText.setText("BT → " + safeName(transport.getBtClient().getConnectedName()));
             } else {
                 statusDot.setBackgroundResource(R.drawable.status_dot_amber);
-                notifDetail = "Searching LAN, Tailscale & BT...";
-                statusText.setText(notifDetail);
+                statusText.setText("Searching LAN, Tailscale & BT...");
             }
-            updateStatusBarNotification("De Librarian", notifDetail);
+            updateStatusBarNotification("De Librarian", formatNotifStatus(netOk, isTs, btOk));
         });
     }
 
     private void ensureStatusNotifChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            android.app.NotificationManager nm =
-                    (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm == null) return;
+            android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(
+                    Context.NOTIFICATION_SERVICE);
+            if (nm == null)
+                return;
             android.app.NotificationChannel ch = new android.app.NotificationChannel(
                     STATUS_NOTIF_CHANNEL_ID,
                     "De Librarian Connection Status",
-                    android.app.NotificationManager.IMPORTANCE_LOW
-            );
+                    android.app.NotificationManager.IMPORTANCE_LOW);
             ch.setDescription("Shows live PC connection status in the status bar");
             ch.setShowBadge(false);
             ch.enableLights(false);
@@ -1203,12 +1229,14 @@ public class MainActivity extends Activity implements SensorEventListener {
     private void updateStatusBarNotification(String title, String text) {
         try {
             if (Build.VERSION.SDK_INT >= 33
-                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    && checkSelfPermission(
+                            "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
                 return;
             }
-            android.app.NotificationManager nm =
-                    (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm == null) return;
+            android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(
+                    Context.NOTIFICATION_SERVICE);
+            if (nm == null)
+                return;
             Intent launch = new Intent(this, MainActivity.class);
             launch.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             int piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
@@ -1348,6 +1376,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                             }
                             statusDot.setBackgroundResource(R.drawable.status_dot_green);
                             statusText.setText("LAN → " + hostname + " (" + endpoint + ")");
+                            updateStatusBarNotification("De Librarian",
+                                    formatNotifStatus(true, false, transport.getBtClient().isConnected()));
                         });
                         return;
                     }
@@ -1375,6 +1405,8 @@ public class MainActivity extends Activity implements SensorEventListener {
                         runOnUiThread(() -> {
                             statusDot.setBackgroundResource(R.drawable.status_dot_green);
                             statusText.setText("Tailscale → " + finalHost + " (" + ts + ")");
+                            updateStatusBarNotification("De Librarian",
+                                    formatNotifStatus(true, true, transport.getBtClient().isConnected()));
                         });
                         return;
                     }
@@ -1858,6 +1890,11 @@ public class MainActivity extends Activity implements SensorEventListener {
         vibrateShort();
         overlayView.triggerSuccessFlash();
 
+        if (payload.startsWith("delibrarian://pair?")) {
+            handlePairingQr(payload);
+            return;
+        }
+
         runOnUiThread(() -> {
             lastFormatText.setText(format);
             lastResultText.setText(payload);
@@ -2265,6 +2302,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                             try {
                                 URL url = new URL("http://" + host + ":" + port + "/upload");
                                 conn = (HttpURLConnection) url.openConnection();
+                                attachTokenHeader(conn);
                                 conn.setRequestMethod("POST");
                                 conn.setDoOutput(true);
                                 conn.setConnectTimeout(4000);
@@ -2432,9 +2470,11 @@ public class MainActivity extends Activity implements SensorEventListener {
                             + "&screen=0"
                             + "&screen_w=840"
                             + "&terminal=" + (termMirrorOpen ? "1" : "0")
-                            + "&term_source=" + termSource;
+                            + "&term_source=" + termSource
+                            + tokenQueryParam("&");
                     URL url = new URL("http://" + h + ":" + p + "/events?" + query);
                     conn = (HttpURLConnection) url.openConnection();
+                    attachTokenHeader(conn);
                     conn.setRequestMethod("GET");
                     conn.setRequestProperty("Accept", "text/event-stream");
                     conn.setConnectTimeout(2500);
@@ -2527,6 +2567,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 body.put("term_source", src);
                 URL url = new URL("http://" + host + ":" + port + "/events/watch");
                 conn = (HttpURLConnection) url.openConnection();
+                attachTokenHeader(conn);
                 conn.setRequestMethod("POST");
                 conn.setRequestProperty("Content-Type", "application/json");
                 conn.setDoOutput(true);
@@ -2661,8 +2702,9 @@ public class MainActivity extends Activity implements SensorEventListener {
         HttpURLConnection conn = null;
         MediaCodec codec = null;
         try {
-            URL url = new URL("http://" + h + ":" + p + "/screen/h264?w=1280&fps=30");
+            URL url = new URL("http://" + h + ":" + p + "/screen/h264?w=1280&fps=30" + tokenQueryParam("&"));
             conn = (HttpURLConnection) url.openConnection();
+            attachTokenHeader(conn);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(2000);
             conn.setReadTimeout(6000);
@@ -2757,8 +2799,9 @@ public class MainActivity extends Activity implements SensorEventListener {
         });
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("http://" + h + ":" + p + "/screen/stream?w=840&fps=18");
+            URL url = new URL("http://" + h + ":" + p + "/screen/stream?w=840&fps=30" + tokenQueryParam("&"));
             conn = (HttpURLConnection) url.openConnection();
+            attachTokenHeader(conn);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(2000);
             conn.setReadTimeout(6000);
@@ -2909,6 +2952,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 }
                 URL url = new URL("http://" + host + ":" + port + "/screen?w=840");
                 conn = (HttpURLConnection) url.openConnection();
+                attachTokenHeader(conn);
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(1500);
                 conn.setReadTimeout(3000);
@@ -2944,6 +2988,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 } else {
                     URL url = new URL("http://" + host + ":" + port + "/mouse");
                     conn = (HttpURLConnection) url.openConnection();
+                    attachTokenHeader(conn);
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
                     conn.setConnectTimeout(800);
@@ -2982,6 +3027,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 } else {
                     URL url = new URL("http://" + host + ":" + port + "/mouse");
                     conn = (HttpURLConnection) url.openConnection();
+                    attachTokenHeader(conn);
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
                     conn.setConnectTimeout(1000);
@@ -3025,6 +3071,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 } else {
                     URL url = new URL("http://" + host + ":" + port + "/wake");
                     conn = (HttpURLConnection) url.openConnection();
+                    attachTokenHeader(conn);
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
                     conn.setConnectTimeout(1500);
@@ -3091,6 +3138,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 } else {
                     URL url = new URL("http://" + host + ":" + port + "/terminal?source=" + src);
                     conn = (HttpURLConnection) url.openConnection();
+                    attachTokenHeader(conn);
                     conn.setRequestMethod("GET");
                     conn.setConnectTimeout(1500);
                     conn.setReadTimeout(2000);
@@ -3152,6 +3200,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 } else {
                     URL url = new URL("http://" + host + ":" + port + "/terminal/key");
                     conn = (HttpURLConnection) url.openConnection();
+                    attachTokenHeader(conn);
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
                     conn.setConnectTimeout(1500);
@@ -3213,6 +3262,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 } else {
                     URL url = new URL("http://" + host + ":" + port + "/type");
                     conn = (HttpURLConnection) url.openConnection();
+                    attachTokenHeader(conn);
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
                     conn.setConnectTimeout(1500);
@@ -3227,6 +3277,291 @@ public class MainActivity extends Activity implements SensorEventListener {
                     conn.getResponseCode();
                 }
             } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private String tokenQueryParam(String prefix) {
+        String tok = transport.getToken();
+        if (tok == null || tok.isEmpty()) return "";
+        try {
+            return prefix + "token=" + java.net.URLEncoder.encode(tok, "UTF-8");
+        } catch (Exception e) {
+            return prefix + "token=" + tok;
+        }
+    }
+
+    private void attachTokenHeader(HttpURLConnection conn) {
+        String tok = transport.getToken();
+        if (conn != null && tok != null && !tok.isEmpty()) {
+            conn.setRequestProperty("X-Scanner-Token", tok);
+        }
+    }
+
+    private void initMultiPcAndMacros() {
+        savedPcsContainer = findViewById(R.id.saved_pcs_container);
+        macrosContainer = findViewById(R.id.macros_container);
+        Button btnPairQr = findViewById(R.id.btn_pair_qr);
+        Button btnMacrosRefresh = findViewById(R.id.btn_macros_refresh);
+        if (btnPairQr != null) {
+            btnPairQr.setOnClickListener(v -> {
+                Toast.makeText(this, "Scan the QR code from scripts/pair-qr.sh on your PC", Toast.LENGTH_LONG).show();
+                selectTab(Tab.SCAN);
+            });
+        }
+        if (btnMacrosRefresh != null) {
+            btnMacrosRefresh.setOnClickListener(v -> fetchPcMacros());
+        }
+        renderSavedPcs();
+        fetchPcMacros();
+    }
+
+    private void handlePairingQr(String uriStr) {
+        try {
+            Uri uri = Uri.parse(uriStr);
+            String host = uri.getQueryParameter("host");
+            String portStr = uri.getQueryParameter("port");
+            String token = uri.getQueryParameter("token");
+            String name = uri.getQueryParameter("name");
+            if (host == null || host.isEmpty() || token == null || token.isEmpty()) {
+                runOnUiThread(() -> Toast.makeText(this, "Invalid pairing QR code", Toast.LENGTH_LONG).show());
+                return;
+            }
+            int port = 8787;
+            if (portStr != null) {
+                try { port = Integer.parseInt(portStr); } catch (NumberFormatException ignored) {}
+            }
+            String endpoint = host + ":" + port;
+            String label = (name != null && !name.isEmpty()) ? name.replace('_', ' ') : host;
+            savePairedPc(label, endpoint, token);
+            switchToPc(label, endpoint, token);
+            runOnUiThread(() -> {
+                lastFormatText.setText("PAIR");
+                lastResultText.setText("Paired with " + label);
+                Toast.makeText(this, "Paired with " + label + " ✓", Toast.LENGTH_LONG).show();
+            });
+        } catch (Exception e) {
+            runOnUiThread(() -> Toast.makeText(this, "Pairing error: " + e.getMessage(), Toast.LENGTH_LONG).show());
+        }
+    }
+
+    private void savePairedPc(String name, String endpoint, String token) {
+        try {
+            String raw = prefs.getString(KEY_SAVED_PCS, "[]");
+            org.json.JSONArray arr = new org.json.JSONArray(raw);
+            org.json.JSONArray next = new org.json.JSONArray();
+            org.json.JSONObject entry = new org.json.JSONObject();
+            entry.put("name", name);
+            entry.put("endpoint", endpoint);
+            entry.put("token", token);
+            next.put(entry);
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject it = arr.optJSONObject(i);
+                if (it != null && !endpoint.equals(it.optString("endpoint"))) {
+                    next.put(it);
+                }
+            }
+            prefs.edit().putString(KEY_SAVED_PCS, next.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void removePairedPc(String endpoint) {
+        try {
+            String raw = prefs.getString(KEY_SAVED_PCS, "[]");
+            org.json.JSONArray arr = new org.json.JSONArray(raw);
+            org.json.JSONArray next = new org.json.JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject it = arr.optJSONObject(i);
+                if (it != null && !endpoint.equals(it.optString("endpoint"))) {
+                    next.put(it);
+                }
+            }
+            prefs.edit().putString(KEY_SAVED_PCS, next.toString()).apply();
+            renderSavedPcs();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void switchToPc(String name, String endpoint, String token) {
+        transport.setEndpoint(endpoint);
+        transport.setToken(token != null ? token : "");
+        prefs.edit()
+                .putString(KEY_HOST, endpoint)
+                .putString(KEY_TOKEN, token != null ? token : "")
+                .apply();
+        wifiPingFailures.set(0);
+        stopSseStream();
+        stopScreenStream();
+        runOnUiThread(() -> {
+            if (inputHost != null) inputHost.setText(endpoint);
+            renderSavedPcs();
+        });
+        discoverPcAsync();
+        fetchPcMacros();
+    }
+
+    private void renderSavedPcs() {
+        runOnUiThread(() -> {
+            if (savedPcsContainer == null) return;
+            savedPcsContainer.removeAllViews();
+            String currentEp = transport.getHost() + ":" + transport.getPort();
+            try {
+                org.json.JSONArray arr = new org.json.JSONArray(prefs.getString(KEY_SAVED_PCS, "[]"));
+                if (arr.length() == 0) {
+                    TextView empty = new TextView(this);
+                    empty.setText("No paired PCs yet. Tap 'Pair via QR' to connect securely.");
+                    empty.setTextColor(getColor(R.color.text_secondary));
+                    empty.setTextSize(12f);
+                    savedPcsContainer.addView(empty);
+                    return;
+                }
+                int margin = (int) (6 * getResources().getDisplayMetrics().density);
+                for (int i = 0; i < arr.length(); i++) {
+                    org.json.JSONObject it = arr.optJSONObject(i);
+                    if (it == null) continue;
+                    final String name = it.optString("name", "PC");
+                    final String endpoint = it.optString("endpoint", "");
+                    final String tok = it.optString("token", "");
+                    boolean active = endpoint.equals(currentEp);
+                    Button b = new Button(this);
+                    b.setAllCaps(false);
+                    b.setText(name + (active ? "  • Active" : ""));
+                    b.setTextSize(12f);
+                    b.setBackgroundResource(active ? R.drawable.btn_primary : R.drawable.btn_secondary);
+                    b.setTextColor(active ? 0xFFFFFFFF : getColor(R.color.text_primary));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            (int) (40 * getResources().getDisplayMetrics().density));
+                    lp.bottomMargin = margin;
+                    b.setOnClickListener(v -> {
+                        vibrateShort();
+                        switchToPc(name, endpoint, tok);
+                    });
+                    b.setOnLongClickListener(v -> {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Remove " + name + "?")
+                                .setMessage("Remove this paired PC from your switcher?")
+                                .setPositiveButton("Remove", (d, w) -> removePairedPc(endpoint))
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                        return true;
+                    });
+                    savedPcsContainer.addView(b, lp);
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void fetchPcMacros() {
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        netExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("http://" + host + ":" + port + "/macros");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(1800);
+                conn.setReadTimeout(2500);
+                attachTokenHeader(conn);
+                if (conn.getResponseCode() != 200) return;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                org.json.JSONArray arr = obj.optJSONArray("macros");
+                if (arr == null) return;
+                runOnUiThread(() -> renderMacros(arr));
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void renderMacros(org.json.JSONArray arr) {
+        if (macrosContainer == null) return;
+        macrosContainer.removeAllViews();
+        if (arr.length() == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("No macros configured (~/.config/de-librarian/macros.json)");
+            empty.setTextColor(getColor(R.color.text_secondary));
+            empty.setTextSize(12f);
+            macrosContainer.addView(empty);
+            return;
+        }
+        int gap = (int) (6 * getResources().getDisplayMetrics().density);
+        int h = (int) (40 * getResources().getDisplayMetrics().density);
+        for (int i = 0; i < arr.length(); i += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            rowLp.bottomMargin = gap;
+            for (int j = 0; j < 2; j++) {
+                int idx = i + j;
+                if (idx >= arr.length()) {
+                    View spacer = new View(this);
+                    row.addView(spacer, new LinearLayout.LayoutParams(0, h, 1f));
+                    break;
+                }
+                org.json.JSONObject m = arr.optJSONObject(idx);
+                if (m == null) continue;
+                final String id = m.optString("id");
+                final String label = m.optString("label", id);
+                Button btn = new Button(this);
+                btn.setAllCaps(false);
+                btn.setText(label);
+                btn.setTextSize(12f);
+                btn.setBackgroundResource(R.drawable.btn_secondary);
+                btn.setTextColor(getColor(R.color.text_primary));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, h, 1f);
+                if (j == 0) lp.rightMargin = gap / 2;
+                else lp.leftMargin = gap / 2;
+                btn.setOnClickListener(v -> runPcMacro(id, label));
+                row.addView(btn, lp);
+            }
+            macrosContainer.addView(row, rowLp);
+        }
+    }
+
+    private void runPcMacro(String id, String label) {
+        String host = transport.getHost();
+        if (host == null || host.isEmpty()) return;
+        int port = transport.getPort();
+        vibrateShort();
+        netExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("http://" + host + ":" + port + "/macro/run");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(3000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                attachTokenHeader(conn);
+                byte[] body = new org.json.JSONObject().put("id", id).toString().getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(body.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body);
+                    os.flush();
+                }
+                int code = conn.getResponseCode();
+                runOnUiThread(() -> Toast.makeText(
+                        this,
+                        code == 200 ? ("Ran: " + label + " ✓") : ("Macro failed (HTTP " + code + ")"),
+                        Toast.LENGTH_SHORT
+                ).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "Macro error: " + e.getMessage(), Toast.LENGTH_SHORT).show());
             } finally {
                 if (conn != null) conn.disconnect();
             }
@@ -3703,6 +4038,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             try {
                 URL url = new URL("http://" + host + ":" + port + "/media");
                 conn = (HttpURLConnection) url.openConnection();
+                attachTokenHeader(conn);
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(1500);
                 conn.setReadTimeout(2000);
@@ -3733,6 +4069,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 if (value != null) body.put("value", value);
                 URL url = new URL("http://" + host + ":" + port + "/media");
                 conn = (HttpURLConnection) url.openConnection();
+                attachTokenHeader(conn);
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setConnectTimeout(1500);
@@ -3823,6 +4160,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 } else {
                     URL url = new URL("http://" + host + ":" + port + "/clipboard?since=" + lastClipSeq);
                     conn = (HttpURLConnection) url.openConnection();
+                    attachTokenHeader(conn);
                     conn.setRequestMethod("GET");
                     conn.setConnectTimeout(1500);
                     conn.setReadTimeout(2000);
@@ -3881,6 +4219,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                 } else {
                     URL url = new URL("http://" + host + ":" + port + "/clipboard");
                     conn = (HttpURLConnection) url.openConnection();
+                    attachTokenHeader(conn);
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
                     conn.setConnectTimeout(1500);
@@ -4035,10 +4374,15 @@ public class MainActivity extends Activity implements SensorEventListener {
         try {
             URL url = new URL("http://" + host + ":" + port + "/bio/challenge");
             conn = (HttpURLConnection) url.openConnection();
+            attachTokenHeader(conn);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(1200);
             conn.setReadTimeout(2500);
-            if (conn.getResponseCode() != 200) return false;
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                bioError = label + " HTTP " + code;
+                return false;
+            }
             StringBuilder sb = new StringBuilder();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -4077,7 +4421,18 @@ public class MainActivity extends Activity implements SensorEventListener {
             String ts = extractHostOnly(tailscaleHost);
             if (!ts.isEmpty()) hosts.add(ts);
 
-            // 1. Try direct Bio-Unlock TCP port 29422 on LAN / Tailscale
+            // 1. If De Librarian Wi-Fi/Tailscale is already reachable on 8787, try HTTP proxy first (avoids UFW blocking 29422)
+            if (wifiReachable) {
+                for (String h : hosts) {
+                    String lbl = h.startsWith("100.") ? "Tailscale" : "Wi-Fi (" + h + ")";
+                    if (tryBioHttp(h, transport.getPort(), lbl)) {
+                        setBioStatus("Connected via " + bioTransportLabel + " — scan finger!", getColor(R.color.status_ok));
+                        return;
+                    }
+                }
+            }
+
+            // 2. Try direct Bio-Unlock TCP port 29422 on LAN / Tailscale
             for (String h : hosts) {
                 String lbl = h.startsWith("100.") ? "Tailscale" : "Wi-Fi (" + h + ")";
                 if (tryBioTcp(h, 550, lbl)) {
@@ -4086,33 +4441,38 @@ public class MainActivity extends Activity implements SensorEventListener {
                 }
             }
 
-            // 2. Fallback: proxy through De Librarian daemon HTTP port 8787 (works even when ufw blocks 29422)
-            for (String h : hosts) {
-                String lbl = h.startsWith("100.") ? "Tailscale" : "Wi-Fi (" + h + ")";
-                if (tryBioHttp(h, transport.getPort(), lbl)) {
-                    setBioStatus("Connected via " + bioTransportLabel + " — scan finger!", getColor(R.color.status_ok));
-                    return;
+            // 3. Fallback HTTP proxy even if wifiReachable flag wasn't set yet
+            if (!wifiReachable) {
+                for (String h : hosts) {
+                    String lbl = h.startsWith("100.") ? "Tailscale" : "Wi-Fi (" + h + ")";
+                    if (tryBioHttp(h, transport.getPort(), lbl)) {
+                        setBioStatus("Connected via " + bioTransportLabel + " — scan finger!", getColor(R.color.status_ok));
+                        return;
+                    }
                 }
             }
 
-            // 3. UDP discovery on LAN
+            // 4. UDP discovery on LAN
             String discovered = discoverBioLanIp();
             if (discovered != null && tryBioTcp(discovered, 600, "Wi-Fi (" + discovered + ")")) {
                 setBioStatus("Connected via " + bioTransportLabel + " — scan finger!", getColor(R.color.status_ok));
                 return;
             }
 
-            // 4. USB adb reverse (127.0.0.1)
+            // 5. USB adb reverse (127.0.0.1) — don't overwrite a Wi-Fi/Tailscale error with "USB failed"
+            String prevErr = bioError;
             if (tryBioTcp("127.0.0.1", 200, "USB")) {
                 setBioStatus("Connected via USB — scan finger!", getColor(R.color.status_ok));
                 return;
             }
+            if (prevErr != null) bioError = prevErr;
 
-            // 5. Bluetooth RFCOMM channel 22
+            // 6. Bluetooth RFCOMM channel 22
             if (tryBioBluetooth()) {
                 setBioStatus("Connected via Bluetooth — scan finger!", getColor(R.color.status_ok));
                 return;
             }
+            if (prevErr != null) bioError = prevErr;
 
             setBioStatus(bioError != null ? bioError : "PC Bio-Unlock not reachable", getColor(R.color.status_err));
         } finally {
@@ -4167,7 +4527,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         vibrateShort();
         new Thread(() -> {
             try {
-                bioChallengeLatch.await(4, TimeUnit.SECONDS);
+                bioChallengeLatch.await(8, TimeUnit.SECONDS);
                 if (bioNonce == null) {
                     setBioStatus(bioError != null ? bioError : "Not connected to PC", getColor(R.color.status_err));
                     return;
@@ -4179,6 +4539,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                     try {
                         URL url = new URL("http://" + bioHttpHost + ":" + bioHttpPort + "/bio/auth");
                         conn = (HttpURLConnection) url.openConnection();
+                        attachTokenHeader(conn);
                         conn.setRequestMethod("POST");
                         conn.setDoOutput(true);
                         conn.setConnectTimeout(2000);

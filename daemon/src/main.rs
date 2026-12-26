@@ -79,9 +79,12 @@ struct ScanResponse {
 struct PingResponse<'a> {
     ok: bool,
     service: &'a str,
+    version: &'a str,
     hostname: &'a str,
     port: u16,
     bt_channel: u8,
+    paired: bool,
+    display_server: &'a str,
 }
 
 struct Deduper {
@@ -178,6 +181,7 @@ struct AppState {
     watch: Mutex<WatchState>,
     display_geom: Mutex<(i32, i32, Instant)>,
     media_paused_by_call: Mutex<bool>,
+    runtime_token: Mutex<Option<String>>,
 }
 
 fn detect_hostname() -> String {
@@ -438,9 +442,152 @@ fn get_display_geometry(display: &str) -> (i32, i32) {
     (1280, 800)
 }
 
+fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+}
+
+fn config_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".config").join("de-librarian")
+}
+
+fn token_file_path() -> PathBuf {
+    config_dir().join("token")
+}
+
+fn load_saved_token() -> Option<String> {
+    let raw = std::fs::read_to_string(token_file_path()).ok()?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn save_token(token: &str) -> Result<(), String> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir config: {}", e))?;
+    let path = token_file_path();
+    std::fs::write(&path, format!("{}\n", token.trim()))
+        .map_err(|e| format!("write token: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn generate_random_token() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut bytes);
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((nanos >> ((i % 16) * 4)) & 0xff) as u8 ^ (i as u8 * 37);
+        }
+    }
+    let mut s = String::with_capacity(32);
+    for b in &bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+fn detect_lan_ip() -> String {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                return addr.ip().to_string();
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+fn build_pair_uri(hostname: &str, port: u16, token: &str) -> String {
+    let ip = detect_lan_ip();
+    format!(
+        "delibrarian://pair?host={}&port={}&token={}&name={}",
+        ip,
+        port,
+        token,
+        hostname.replace(' ', "_")
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MacroEntry {
+    id: String,
+    label: String,
+    cmd: String,
+}
+
+fn macros_file_path() -> PathBuf {
+    config_dir().join("macros.json")
+}
+
+fn load_macros() -> Vec<MacroEntry> {
+    let path = macros_file_path();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(list) = serde_json::from_str::<Vec<MacroEntry>>(&raw) {
+            return list;
+        }
+    }
+    let defaults = vec![
+        MacroEntry {
+            id: "lock".to_string(),
+            label: "Lock PC".to_string(),
+            cmd: "loginctl lock-session || xdg-screensaver lock".to_string(),
+        },
+        MacroEntry {
+            id: "sleep".to_string(),
+            label: "Sleep PC".to_string(),
+            cmd: "systemctl suspend".to_string(),
+        },
+        MacroEntry {
+            id: "terminal".to_string(),
+            label: "Terminal".to_string(),
+            cmd: "x-terminal-emulator || gnome-terminal || xfce4-terminal || konsole || alacritty".to_string(),
+        },
+        MacroEntry {
+            id: "files".to_string(),
+            label: "Files".to_string(),
+            cmd: "xdg-open \"$HOME\"".to_string(),
+        },
+    ];
+    let _ = std::fs::create_dir_all(config_dir());
+    if let Ok(json) = serde_json::to_string_pretty(&defaults) {
+        let _ = std::fs::write(&path, json);
+    }
+    defaults
+}
+
 fn capture_screen_jpeg(target_w: u32) -> Result<(Vec<u8>, i32, i32), String> {
     let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
     let (w, h) = get_display_geometry(&display);
+
+    if is_wayland() {
+        if let Ok(out) = Command::new("grim")
+            .args(["-t", "jpeg", "-q", "75", "-"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() && !out.stdout.is_empty() {
+                return Ok((out.stdout, w, h));
+            }
+        }
+    }
+
     let size_arg = format!("{}x{}", w, h);
     let scale_arg = format!("scale={}:-1", target_w.clamp(320, 1280));
     let out = Command::new("ffmpeg")
@@ -830,6 +977,65 @@ fn control_mouse_ext(state: &AppState, action: &str, nx: f64, ny: f64, dx: i32, 
         other => return Err(format!("unknown mouse action: {}", other)),
     };
 
+    if is_wayland() {
+        let yd_ok = match action {
+            "rmove" => Command::new("ydotool")
+                .args(["mousemove", "-x", &dxs, "-y", &dys])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false),
+            "click_cur" => Command::new("ydotool")
+                .args(["click", "0xC0"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false),
+            "rclick_cur" => Command::new("ydotool")
+                .args(["click", "0xC1"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false),
+            "scroll_up" | "scroll_up_cur" => Command::new("ydotool")
+                .args(["mousemove", "-w", "--", "0", "3"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false),
+            "scroll_down" | "scroll_down_cur" => Command::new("ydotool")
+                .args(["mousemove", "-w", "--", "0", "-3"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false),
+            "click" => Command::new("ydotool")
+                .args(["mousemove", "-a", "-x", &xs, "-y", &ys])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+                && Command::new("ydotool")
+                    .args(["click", "0xC0"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false),
+            "rclick" => Command::new("ydotool")
+                .args(["mousemove", "-a", "-x", &xs, "-y", &ys])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+                && Command::new("ydotool")
+                    .args(["click", "0xC1"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false),
+            "move" => Command::new("ydotool")
+                .args(["mousemove", "-a", "-x", &xs, "-y", &ys])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false),
+            _ => false,
+        };
+        if yd_ok {
+            return Ok(());
+        }
+    }
+
     let status = Command::new("xdotool")
         .env("DISPLAY", &display)
         .args(&args)
@@ -904,6 +1110,19 @@ fn type_on_pc(text: Option<&str>, key: Option<&str>) -> Result<(), String> {
             "Return" | "BackSpace" | "Tab" | "Escape" | "space" => k,
             _ => return Err(format!("unsupported key: {}", k)),
         };
+        if is_wayland() {
+            let wt_ok = Command::new("wtype")
+                .args(["-k", allowed])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if wt_ok {
+                return Ok(());
+            }
+        }
         let status = Command::new("xdotool")
             .env("DISPLAY", &display)
             .args(["key", "--clearmodifiers", allowed])
@@ -921,6 +1140,30 @@ fn type_on_pc(text: Option<&str>, key: Option<&str>) -> Result<(), String> {
     if let Some(t) = text {
         if t.is_empty() {
             return Ok(());
+        }
+        if is_wayland() {
+            let wt_ok = Command::new("wtype")
+                .args(["--", t])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if wt_ok {
+                return Ok(());
+            }
+            let yd_ok = Command::new("ydotool")
+                .args(["type", "--", t])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if yd_ok {
+                return Ok(());
+            }
         }
         let status = Command::new("xdotool")
             .env("DISPLAY", &display)
@@ -1953,8 +2196,17 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
     }
 
-    if let Some(expected) = &state.config.token {
-        if path != "/ping" && provided_token.as_deref() != Some(expected.as_str()) {
+    let query_token = query_param(path, "token");
+    let effective_token = provided_token.as_deref().or(query_token.as_deref());
+    let active_expected = state.runtime_token.lock().unwrap().clone();
+    let is_loopback = stream
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+
+    if let Some(expected) = &active_expected {
+        let is_public = path.starts_with("/ping") || (is_loopback && path.starts_with("/pair/local"));
+        if !is_public && effective_token != Some(expected.as_str()) {
             write_http_response(
                 &mut stream,
                 "401 Unauthorized",
@@ -1968,12 +2220,102 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<AppState>) {
         let resp = PingResponse {
             ok: true,
             service: "de-librarian",
+            version: "0.1.0",
             hostname: &state.config.hostname,
             port: state.config.port,
             bt_channel: state.config.bt_channel,
+            paired: active_expected.is_some(),
+            display_server: if is_wayland() { "wayland" } else { "x11" },
         };
         let body = serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"ok":true}"#.to_string());
         write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/pair/local") {
+        if !is_loopback {
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                r#"{"ok":false,"error":"loopback only"}"#,
+            );
+            return;
+        }
+        let rotate = query_param(path, "rotate").as_deref() == Some("1");
+        let tok = {
+            let mut guard = state.runtime_token.lock().unwrap();
+            if rotate || guard.is_none() {
+                let new_tok = generate_random_token();
+                let _ = save_token(&new_tok);
+                *guard = Some(new_tok.clone());
+                new_tok
+            } else {
+                guard.clone().unwrap()
+            }
+        };
+        let uri = build_pair_uri(&state.config.hostname, state.config.port, &tok);
+        let body = serde_json::json!({
+            "ok": true,
+            "uri": uri,
+            "token": tok,
+            "hostname": state.config.hostname,
+            "port": state.config.port,
+            "host": detect_lan_ip(),
+        })
+        .to_string();
+        write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/macros") {
+        let list = load_macros();
+        let body = serde_json::json!({
+            "ok": true,
+            "macros": list,
+        })
+        .to_string();
+        write_http_response(&mut stream, "200 OK", &body);
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/macro/run") {
+        let capped = (content_length as usize).min(4096);
+        let mut buf = vec![0u8; capped];
+        if capped > 0 {
+            let _ = reader.read_exact(&mut buf);
+        }
+        let body_str = String::from_utf8_lossy(&buf);
+        let val = serde_json::from_str::<serde_json::Value>(&body_str).unwrap_or_default();
+        let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let list = load_macros();
+        let Some(entry) = list.into_iter().find(|m| m.id == id) else {
+            write_http_response(
+                &mut stream,
+                "404 Not Found",
+                r#"{"ok":false,"error":"macro not found"}"#,
+            );
+            return;
+        };
+        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+        match Command::new("sh")
+            .arg("-c")
+            .arg(&entry.cmd)
+            .env("DISPLAY", &display)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                println!("[{}] MACRO RUN: {} ({})", timestamp(), entry.label, entry.id);
+                let resp = serde_json::json!({"ok": true, "id": entry.id, "label": entry.label}).to_string();
+                write_http_response(&mut stream, "200 OK", &resp);
+            }
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("macro spawn failed: {}", e)}).to_string();
+                write_http_response(&mut stream, "500 Internal Server Error", &resp);
+            }
+        }
         return;
     }
 
@@ -3085,13 +3427,18 @@ fn parse_args() -> Result<Config, String> {
 }
 
 fn main() {
-    let config = match parse_args() {
+    let mut config = match parse_args() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {}", e);
             std::process::exit(2);
         }
     };
+
+    if config.token.is_none() {
+        config.token = load_saved_token();
+    }
+    let initial_token = config.token.clone();
 
     let state = Arc::new(AppState {
         deduper: Mutex::new(Deduper::new(config.cooldown)),
@@ -3113,6 +3460,7 @@ fn main() {
         }),
         display_geom: Mutex::new((0, 0, Instant::now() - Duration::from_secs(60))),
         media_paused_by_call: Mutex::new(false),
+        runtime_token: Mutex::new(initial_token),
         config,
     });
 

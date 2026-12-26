@@ -41,6 +41,14 @@ public class TransportManager {
         return port;
     }
 
+    public String getToken() {
+        return token != null ? token : "";
+    }
+
+    public void setToken(String token) {
+        this.token = token != null ? token.trim() : "";
+    }
+
     public void setEndpoint(String rawHostPort) {
         if (rawHostPort == null) {
             this.host = "";

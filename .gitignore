@@ -15,3 +15,10 @@
 *.swo
 .idea/
 .vscode/
+
+# Packaging & distribution outputs
+/dist/
+
+# Python bytecode
+__pycache__/
+*.pyc
